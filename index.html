@@ -267,6 +267,9 @@ body.printing #print-root { display: block; max-width: 760px; margin: 0 auto; pa
 .twrap td:first-child, .twrap th:first-child { min-width: 132px; }
 .modal td:first-child, .rp td:first-child { min-width: 0; }
 
+/* expense reference table: keep the item and basis columns readable */
+#xrTable td:nth-child(2) { min-width: 200px; } #xrTable td:last-child { min-width: 240px; }
+
 </style>
 </head>
 <body>
@@ -2446,6 +2449,330 @@ body.printing #print-root { display: block; max-width: 760px; margin: 0 auto; pa
     mortgagePlan, reverseAffordability, costs, solar, investment, rental, equityRelease, optLoan, optimisation, currentHousing, finances, SCENARIO_DELTAS, applyScenario, wealthCfg, wealth, SHOCKS, stress, backtest, scenarioSummary };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 
+// ---- engine/expenses.js
+/* WealthLens engine — household expense planner (pure).
+ *
+ * A plan holds a spending history (imported from the user's own CSV), a few settings and a list of
+ * scenarios (e.g. "Calgary — rent", "Melbourne — buy"). Each scenario is a set of monthly amounts in
+ * its own currency plus, for buyers, a home price, deposit and loan terms. Mortgage payments, transfer
+ * tax and lender ratios come from the existing mortgage and rules modules; nothing here feeds back
+ * into them. The built-in defaults are an ILLUSTRATIVE household — no personal data ships in the app.
+ */
+(function (root) {
+  'use strict';
+  const WL = (root.WL = root.WL || {});
+  const { num, div, pos, clamp } = WL.core;
+  const R = WL.rules, M = WL.mortgage;
+
+  const SECTIONS = ['Housing', 'Utilities', 'Household', 'Food', 'Children', 'Health', 'Transport', 'Travel', 'Giving', 'Lifestyle'];
+  /** Spending-history categories the importer understands (anything else lands in "other"). */
+  const CANON = [
+    ['housing', /^hous(ing|e)\b|\brent\b|mortgage/i, 'Housing'], ['food', /food|grocer|dining|restaurant/i, 'Food'], ['utilities', /utilit|internet|phone|mobile/i, 'Utilities'],
+    ['international', /internation|overseas/i, 'International travel'], ['travel', /travel|vacation|holiday/i, 'Travel'], ['car', /\bcar\b|auto|vehicle/i, 'Car'],
+    ['transport', /transport|transit|fuel|gas\b/i, 'Transportation'], ['kids', /baby|child|kid|daycare/i, 'Children'], ['giving', /gift|giving|charit|donat/i, 'Gifts & giving'],
+    ['household', /household|home supplies|supplies/i, 'Household'], ['clothing', /cloth|apparel/i, 'Clothing'], ['personal', /personal/i, 'Personal care'],
+    ['health', /health|fitness|medic|dental|pharm/i, 'Health & fitness'], ['social', /social|entertain|subscription/i, 'Social & entertainment'], ['education', /educat|develop|course|tuition/i, 'Education'],
+    ['other', /.*/, 'Other']
+  ];
+  const canonOf = (name) => { const n = String(name || ''); for (const c of CANON) if (c[1].test(n)) return c[0]; return 'other'; };
+
+  /**
+   * Budget lines. `from` = [history category, share] used to project the line from past spending;
+   * lines without `from` are structural (they differ by city and tenure) and start from an estimate.
+   * `only` restricts a line to renters or buyers.
+   */
+  const LINES = [
+    { k: 'rent', sec: 'Housing', label: 'Rent', max: 6000, only: 'rent', note: 'Use a real listing for the home you would rent.' },
+    { k: 'homeIns', sec: 'Housing', label: 'Home / contents insurance', max: 600, note: 'Estimate — get a quote. Renters: contents only.' },
+    { k: 'strata', sec: 'Housing', label: { CA: 'Condo / HOA fees', AU: 'Strata / body corporate' }, max: 1500, only: 'buy', note: 'Zero for a detached house.' },
+    { k: 'energy', sec: 'Utilities', label: { CA: 'Electricity and natural gas', AU: 'Electricity and gas' }, max: 800, note: 'Estimate — depends on the home, climate and solar.' },
+    { k: 'water', sec: 'Utilities', label: { CA: 'Water, sewer and waste', AU: 'Water and sewerage' }, max: 400, note: 'Estimate. Often included in rent.' },
+    { k: 'internet', sec: 'Utilities', label: 'Internet and mobile plans', max: 500, from: ['utilities', 1], note: 'Projected from your "Utilities" spending.' },
+    { k: 'supplies', sec: 'Household', label: 'Household supplies and furnishings', max: 800, from: ['household', 1], note: 'Projected from your "Household" spending.' },
+    { k: 'groceries', sec: 'Food', label: 'Groceries', max: 3000, from: ['food', 0.8], note: 'Projected from "Food": assumed 80% groceries — adjust the split to match your receipts.' },
+    { k: 'dining', sec: 'Food', label: 'Eating out, coffee and takeaway', max: 1500, from: ['food', 0.2], note: 'Projected from "Food": assumed 20% eating out.' },
+    { k: 'childcare', sec: 'Children', label: { CA: 'Childcare, preschool and school fees', AU: 'Childcare, kinder and school costs' }, max: 3000, note: 'Depends on the children\'s ages in the plan year — set it for that year, not today.' },
+    { k: 'kidsOther', sec: 'Children', label: 'Children: clothes, gear and activities', max: 1500, from: ['kids', 1], note: 'Projected from your "Children" spending (which may include today\'s childcare).' },
+    { k: 'healthIns', sec: 'Health', label: { CA: 'Health and dental insurance', AU: 'Private health insurance' }, max: 1000, note: 'Estimate — depends on employer cover (Canada) or the policy chosen (Australia).' },
+    { k: 'medical', sec: 'Health', label: 'Medical, pharmacy and fitness', max: 800, from: ['health', 1], note: 'Projected from your "Health & fitness" spending.' },
+    { k: 'carPayment', sec: 'Transport', label: 'Car loan or lease', max: 2000, note: 'Zero if the car is owned outright.' },
+    { k: 'carIns', sec: 'Transport', label: 'Car insurance', max: 800, from: ['car', 0.65], note: 'Projected from "Car": assumed 65% insurance. Premiums differ a lot between countries — get a quote.' },
+    { k: 'carReg', sec: 'Transport', label: { CA: 'Registration, servicing and tyres', AU: 'Rego, servicing and tyres' }, max: 600, from: ['car', 0.35], note: 'Projected from "Car": assumed 35% registration and servicing.' },
+    { k: 'fuel', sec: 'Transport', label: 'Fuel or charging', max: 800, from: ['transport', 0.75], note: 'Projected from "Transportation": assumed 75% fuel.' },
+    { k: 'transit', sec: 'Transport', label: 'Public transport, parking and tolls', max: 600, from: ['transport', 0.25], note: 'Projected from "Transportation": assumed 25%.' },
+    { k: 'travelIntl', sec: 'Travel', label: 'International travel', max: 3000, from: ['international', 1], note: 'Projected from your "International" spending. It varies a lot year to year.' },
+    { k: 'travelDom', sec: 'Travel', label: 'Domestic travel and holidays', max: 1500, from: ['travel', 1], note: 'Projected from your "Travel" spending.' },
+    { k: 'giving', sec: 'Giving', label: 'Gifts and giving', max: 2000, from: ['giving', 1], note: 'Projected from your "Gifts & giving" spending.' },
+    { k: 'clothing', sec: 'Lifestyle', label: 'Clothing (adults)', max: 600, from: ['clothing', 1], note: 'Projected from your "Clothing" spending.' },
+    { k: 'personal', sec: 'Lifestyle', label: 'Personal care', max: 500, from: ['personal', 1], note: 'Projected from your "Personal care" spending.' },
+    { k: 'social', sec: 'Lifestyle', label: 'Entertainment and subscriptions', max: 1000, from: ['social', 1], note: 'Projected from your "Social & entertainment" spending.' },
+    { k: 'education', sec: 'Lifestyle', label: 'Courses and education', max: 800, from: ['education', 1], note: 'Projected from your "Education" spending.' },
+    { k: 'other', sec: 'Lifestyle', label: 'Everything else', max: 1500, from: ['other', 1], note: 'Projected from uncategorised spending.' }
+  ];
+  const LINE = {}; LINES.forEach((l) => (LINE[l.k] = l));
+  const lineLabel = (l, country) => (typeof l.label === 'string' ? l.label : l.label[country] || l.label.CA);
+
+  /** Scenario parameters: [key, label, kind, min, max]. kind: money | pct | int | text | choice */
+  const PARAMS = [
+    ['country', 'Country (CA or AU)', 'choice'], ['region', 'Province / state code', 'choice'], ['tenure', 'rent or buy', 'choice'], ['year', 'Plan year', 'int', 2020, 2100],
+    ['takeHomeMo', 'Household take-home pay / month', 'money', 0, 1e6], ['grossAnnual', 'Household gross income / year', 'money', 0, 1e8],
+    ['homePrice', 'Home price', 'money', 0, 1e8], ['deposit', 'Deposit (down payment)', 'money', 0, 1e8], ['ratePct', 'Mortgage rate %', 'pct', 0, 25], ['amortYears', 'Loan length, years', 'int', 1, 40],
+    ['propTaxPct', 'Property tax / council rates, % of value a year', 'pct', 0, 5], ['maintPct', 'Maintenance, % of value a year', 'pct', 0, 10],
+    ['closingOther', 'Legal and other closing costs', 'money', 0, 1e6], ['firstHome', 'First-home buyer (yes / no)', 'choice']
+  ];
+
+  // ---- illustrative defaults (round numbers; not anybody's real finances) ------------------------------
+  const SAMPLE_BASELINE = { housing: 24000, food: 12000, utilities: 2400, international: 5000, travel: 1500, car: 3600, transport: 1500, kids: 3000, giving: 2000, household: 1500, clothing: 900, personal: 500, health: 600, social: 900, education: 300, other: 600 };
+  const STRUCT = { // starting estimates for structural lines: [renter, buyer]
+    CA: { homeIns: [35, 150], energy: [150, 320], water: [0, 110], healthIns: [80, 80], childcare: [150, 150], carPayment: [0, 0], strata: [0, 0] },
+    AU: { homeIns: [40, 170], energy: [200, 220], water: [60, 90], healthIns: [350, 350], childcare: [150, 150], carPayment: [0, 0], strata: [0, 0] }
+  };
+  const TEMPLATES = [
+    { id: 'ca-rent', name: 'Calgary — rent', country: 'CA', region: 'AB', tenure: 'rent', rent: 2400, takeHomeMo: 9000, grossAnnual: 150000, homePrice: 650000, deposit: 130000, ratePct: 4.5, amortYears: 25, propTaxPct: 0.65, maintPct: 1 },
+    { id: 'ca-buy', name: 'Calgary — buy with mortgage', country: 'CA', region: 'AB', tenure: 'buy', rent: 2400, takeHomeMo: 9000, grossAnnual: 150000, homePrice: 650000, deposit: 130000, ratePct: 4.5, amortYears: 25, propTaxPct: 0.65, maintPct: 1 },
+    { id: 'au-rent', name: 'Melbourne — rent', country: 'AU', region: 'VIC', tenure: 'rent', rent: 2800, takeHomeMo: 10000, grossAnnual: 165000, homePrice: 850000, deposit: 170000, ratePct: 5.9, amortYears: 30, propTaxPct: 0.33, maintPct: 1 },
+    { id: 'au-buy', name: 'Melbourne — buy with mortgage', country: 'AU', region: 'VIC', tenure: 'buy', rent: 2800, takeHomeMo: 10000, grossAnnual: 165000, homePrice: 850000, deposit: 170000, ratePct: 5.9, amortYears: 30, propTaxPct: 0.33, maintPct: 1 }
+  ];
+  const DEFAULT_SETTINGS = { planYear: 2030, fxCadToAud: 1.07, fxDate: '2026-12-23', fxSource: 'Bank of Canada daily rate', inflCA: 2.2, inflAU: 2.5, targetSavingsPct: 20, basis: 'average', showCur: 'CAD' };
+
+  // ---- spending history --------------------------------------------------------------------------------
+  function splitCsvLine(line) {
+    const out = []; let cur = '', q = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (q) { if (ch === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += ch; }
+      else if (ch === '"') q = true; else if (ch === ',') { out.push(cur); cur = ''; } else cur += ch;
+    }
+    out.push(cur); return out.map((x) => x.trim());
+  }
+  const money = (v) => { if (typeof v === 'number') return isFinite(v) ? v : 0; const s = String(v === null || v === undefined ? '' : v).replace(/[^0-9.\-]/g, ''); const n = parseFloat(s); return isFinite(n) ? n : 0; };
+
+  /**
+   * Parse a spending-history CSV with columns Year, Category, [Jan..Dec], Total.
+   * Returns { years: [{ year, cats: {canon: annual}, rows: [{category, canon, total}], total }], errors: [] }.
+   */
+  function parseHistoryCsv(text) {
+    const lines = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim());
+    const errors = [];
+    if (lines.length < 2) return { years: [], errors: ['The file is empty.'] };
+    const head = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
+    const iy = head.indexOf('year'), ic = head.indexOf('category'), it = head.indexOf('total');
+    if (iy < 0 || ic < 0) return { years: [], errors: ['Expected the columns "Year" and "Category" (plus monthly columns and/or "Total").'] };
+    const monthIdx = head.map((h, i) => (/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/.test(h) ? i : -1)).filter((i) => i >= 0);
+    const byYear = {};
+    lines.slice(1, 2001).forEach((ln, n) => {
+      const c = splitCsvLine(ln), year = Math.round(money(c[iy])), cat = String(c[ic] || '').slice(0, 60);
+      if (!(year >= 1990 && year <= 2100) || !cat) { errors.push('Row ' + (n + 2) + ' skipped (no year or category).'); return; }
+      if (/^(grand )?total$/i.test(cat)) return;
+      const months = monthIdx.reduce((s, i) => s + money(c[i]), 0);
+      const total = Math.max(0, it >= 0 && String(c[it] || '').trim() !== '' ? money(c[it]) : months);
+      const y = (byYear[year] = byYear[year] || { year, cats: {}, rows: [], total: 0 }), canon = canonOf(cat);
+      y.cats[canon] = (y.cats[canon] || 0) + total; y.rows.push({ category: cat, canon, total }); y.total += total;
+    });
+    const years = Object.keys(byYear).map(Number).sort((a, b) => a - b).map((y) => byYear[y]);
+    if (!years.length) errors.push('No usable rows were found.');
+    return { years, errors: errors.slice(0, 10) };
+  }
+
+  /** Baseline annual spending per category. basis: 'latest' (most recent year) | 'average' (all imported years). */
+  function baselineOf(plan) {
+    const h = plan && plan.history, basis = plan && plan.settings && plan.settings.basis === 'latest' ? 'latest' : 'average';
+    if (!h || !h.years || !h.years.length) return { cats: Object.assign({}, SAMPLE_BASELINE), year: 2026, basis, sample: true, count: 0 };
+    const last = h.years[h.years.length - 1], cats = {};
+    if (basis === 'latest') Object.assign(cats, last.cats);
+    else h.years.forEach((y) => Object.keys(y.cats).forEach((k) => (cats[k] = (cats[k] || 0) + y.cats[k] / h.years.length)));
+    return { cats, year: last.year, basis, sample: false, count: h.years.length, currency: h.currency === 'AU' ? 'AU' : 'CA' };
+  }
+
+  /** Factor that takes a baseline amount (base currency, base year) to the scenario's currency and plan year. */
+  function projectionFactor(sc, base, settings) {
+    const yrs = Math.max(0, num(sc.year, settings.planYear) - num(base.year, 2026));
+    const infl = num(sc.country === 'AU' ? settings.inflAU : settings.inflCA) / 100;
+    const from = base.currency === 'AU' ? 'AU' : 'CA', fx = pos(settings.fxCadToAud) || 1;
+    const conv = from === sc.country ? 1 : sc.country === 'AU' ? fx : 1 / fx;
+    return Math.pow(1 + infl, yrs) * conv;
+  }
+
+  /** Monthly amounts for the history-driven lines of a scenario. Returns { key: amount }. */
+  function derive(sc, plan) {
+    const base = baselineOf(plan), f = projectionFactor(sc, base, plan.settings), out = {};
+    LINES.forEach((l) => { if (l.from) out[l.k] = Math.round(pos(base.cats[l.from[0]]) * l.from[1] / 12 * f); });
+    return out;
+  }
+
+  // ---- plan ----------------------------------------------------------------------------------------------
+  function scenarioFromTemplate(t, plan) {
+    const sc = { id: t.id, name: t.name, country: t.country, region: t.region, tenure: t.tenure, year: num(plan.settings.planYear, 2030), takeHomeMo: t.takeHomeMo, grossAnnual: t.grossAnnual,
+      homePrice: t.homePrice, deposit: t.deposit, ratePct: t.ratePct, amortYears: t.amortYears, propTaxPct: t.propTaxPct, maintPct: t.maintPct, closingOther: 2500, firstHome: true, items: {} };
+    const st = STRUCT[t.country], i = t.tenure === 'buy' ? 1 : 0;
+    LINES.forEach((l) => (sc.items[l.k] = st[l.k] ? st[l.k][i] : 0));
+    sc.items.rent = t.rent;
+    Object.assign(sc.items, derive(sc, plan));
+    return sc;
+  }
+  function defaultPlan() {
+    const plan = { version: 1, settings: Object.assign({}, DEFAULT_SETTINGS), history: null, scenarios: [], selected: 'ca-rent', notes: {}, sample: true, updatedAt: '' };
+    plan.scenarios = TEMPLATES.map((t) => scenarioFromTemplate(t, plan));
+    return plan;
+  }
+  const str = (v, n) => String(v === null || v === undefined ? '' : v).replace(/[\u0000-\u001f]/g, ' ').slice(0, n);
+  const rng = (v, lo, hi, fb) => { const n = money(v); return clamp(isFinite(n) ? n : fb, lo, hi); };
+
+  function sanitizeScenario(raw, i) {
+    raw = raw && typeof raw === 'object' ? raw : {};
+    const country = raw.country === 'AU' || /^au/i.test(String(raw.country)) ? 'AU' : 'CA';
+    const regions = R.regionList(country).map((r) => r.code), region = regions.indexOf(String(raw.region).toUpperCase()) >= 0 ? String(raw.region).toUpperCase() : country === 'AU' ? 'VIC' : 'AB';
+    const yes = (v) => v === true || /^(true|yes|y|1)$/i.test(String(v));
+    const sc = { id: str(raw.id || 's' + (i + 1), 24).replace(/[^A-Za-z0-9_-]/g, '') || 's' + (i + 1), name: str(raw.name || 'Scenario ' + (i + 1), 60) || 'Scenario ' + (i + 1), country, region,
+      tenure: /buy|own|mortgage/i.test(String(raw.tenure)) ? 'buy' : 'rent', year: Math.round(rng(raw.year, 2020, 2100, 2030)), takeHomeMo: rng(raw.takeHomeMo, 0, 1e6, 0), grossAnnual: rng(raw.grossAnnual, 0, 1e8, 0),
+      homePrice: rng(raw.homePrice, 0, 1e8, 0), deposit: rng(raw.deposit, 0, 1e8, 0), ratePct: rng(raw.ratePct, 0, 25, 0), amortYears: Math.round(rng(raw.amortYears, 1, 40, 25)),
+      propTaxPct: rng(raw.propTaxPct, 0, 5, 0), maintPct: rng(raw.maintPct, 0, 10, 0), closingOther: rng(raw.closingOther, 0, 1e6, 0), firstHome: raw.firstHome === undefined ? true : yes(raw.firstHome), items: {} };
+    const items = raw.items && typeof raw.items === 'object' ? raw.items : {};
+    LINES.forEach((l) => (sc.items[l.k] = rng(items[l.k], 0, 1e6, 0)));
+    return sc;
+  }
+  function sanitizePlan(raw) {
+    const d = defaultPlan();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return d;
+    const s = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
+    const plan = { version: 1, settings: {
+      planYear: Math.round(rng(s.planYear, 2020, 2100, 2030)), fxCadToAud: rng(s.fxCadToAud, 0.2, 5, DEFAULT_SETTINGS.fxCadToAud) || DEFAULT_SETTINGS.fxCadToAud, fxDate: str(s.fxDate, 24), fxSource: str(s.fxSource, 60),
+      inflCA: rng(s.inflCA, -5, 20, 2.2), inflAU: rng(s.inflAU, -5, 20, 2.5), targetSavingsPct: rng(s.targetSavingsPct, 0, 90, 20), basis: s.basis === 'latest' ? 'latest' : 'average', showCur: ['CAD', 'AUD', 'local'].indexOf(s.showCur) >= 0 ? s.showCur : 'CAD' },
+      history: null, scenarios: [], selected: '', notes: {}, sample: !!raw.sample, updatedAt: str(raw.updatedAt, 30) };
+    const h = raw.history;
+    if (h && Array.isArray(h.years)) {
+      const years = h.years.filter((y) => y && y.year >= 1990 && y.year <= 2100 && y.cats && typeof y.cats === 'object').slice(-12).map((y) => {
+        const cats = {}; CANON.forEach((c) => { const v = rng(y.cats[c[0]], 0, 1e8, 0); if (v > 0) cats[c[0]] = v; });
+        const rows = (Array.isArray(y.rows) ? y.rows : []).slice(0, 60).map((r) => ({ category: str(r && r.category, 60), canon: canonOf(r && r.category), total: rng(r && r.total, 0, 1e8, 0) }));
+        return { year: Math.round(y.year), cats, rows, total: Object.keys(cats).reduce((t, k) => t + cats[k], 0) };
+      });
+      if (years.length) plan.history = { years, currency: h.currency === 'AU' ? 'AU' : 'CA', file: str(h.file, 80), importedAt: str(h.importedAt, 30) };
+    }
+    const list = Array.isArray(raw.scenarios) ? raw.scenarios.slice(0, 8) : [];
+    const seen = {};
+    list.forEach((x, i) => { const sc = sanitizeScenario(x, i); while (seen[sc.id]) sc.id += 'x'; seen[sc.id] = 1; plan.scenarios.push(sc); });
+    if (!plan.scenarios.length) plan.scenarios = d.scenarios;
+    plan.selected = plan.scenarios.some((x) => x.id === raw.selected) ? raw.selected : plan.scenarios[0].id;
+    if (raw.notes && typeof raw.notes === 'object') LINES.forEach((l) => { if (typeof raw.notes[l.k] === 'string' && raw.notes[l.k].trim()) plan.notes[l.k] = str(raw.notes[l.k], 300); });
+    return plan;
+  }
+  const noteOf = (plan, k) => (plan.notes && plan.notes[k]) || (LINE[k] ? LINE[k].note : '');
+
+  // ---- calculation ---------------------------------------------------------------------------------------
+  /** Everything about one scenario: mortgage, itemised monthly costs, totals and what is left over. */
+  function compute(sc) {
+    const buy = sc.tenure === 'buy', c = sc.country;
+    const price = buy ? pos(sc.homePrice) : 0, dep = buy ? Math.min(pos(sc.deposit), price) : 0;
+    const comp = R.compounding(c, 'fixed');
+    let pu = null, loan = 0, payment = 0, interestY1 = 0, principalY1 = 0;
+    if (buy && price > 0) {
+      pu = M.purchase({ price, downPct: div(dep, price) * 100, country: c, region: sc.region, amortYears: sc.amortYears, fthb: sc.firstHome, legal: sc.closingOther });
+      loan = pu.loan; payment = M.payment(loan, sc.ratePct, sc.amortYears, 12, comp);
+      const r = M.periodicRate(sc.ratePct, 12, comp); let bal = loan;
+      for (let i = 0; i < 12 && bal > 0.005; i++) { const int = bal * r, pr = Math.min(bal, payment - int); interestY1 += int; principalY1 += pr; bal -= pr; }
+    }
+    const propTaxMo = price * pos(sc.propTaxPct) / 100 / 12, maintMo = price * pos(sc.maintPct) / 100 / 12;
+    const lines = [];
+    const add = (k, sec, label, monthly, computed, note) => lines.push({ k, sec, label, monthly, annual: monthly * 12, computed: !!computed, note: note || '' });
+    if (buy) {
+      add('calc.mortgageInterest', 'Housing', 'Mortgage — interest (year 1 average)', interestY1 / 12, true, 'The cost of borrowing. Falls each year as the loan is repaid.');
+      add('calc.mortgagePrincipal', 'Housing', 'Mortgage — principal repaid (year 1 average)', principalY1 / 12, true, 'Cash out of your pocket, but it becomes home equity rather than being spent.');
+      add('calc.propTax', 'Housing', c === 'AU' ? 'Council rates' : 'Property tax', propTaxMo, true, pos(sc.propTaxPct) + '% of the home value a year — check the actual bill for the suburb.');
+      add('calc.maint', 'Housing', 'Maintenance and repairs reserve', maintMo, true, pos(sc.maintPct) + '% of the home value a year, a common planning allowance.');
+    }
+    LINES.forEach((l) => { if (!l.only || l.only === sc.tenure) add(l.k, l.sec, lineLabel(l, c), pos(sc.items[l.k]), false, l.note); });
+    const order = (l) => SECTIONS.indexOf(l.sec);
+    lines.sort((a, b) => order(a) - order(b));
+    const sections = SECTIONS.map((name) => ({ name, monthly: lines.filter((l) => l.sec === name).reduce((s, l) => s + l.monthly, 0) }));
+    const totalMo = sections.reduce((s, x) => s + x.monthly, 0), mortgageMo = (interestY1 + principalY1) / 12;
+    const housingMo = sections[0].monthly, take = pos(sc.takeHomeMo), surplusMo = take - totalMo;
+    const stressRate = R.stressRate(sc.ratePct, c), stressPayment = M.payment(loan, stressRate, sc.amortYears, 12, comp);
+    let lender = null;
+    if (buy && loan > 0 && pos(sc.grossAnnual) > 0) lender = M.affordability({ loan, ratePct: sc.ratePct, amortYears: sc.amortYears, country: c, rateType: 'fixed', grossAnnualIncome: sc.grossAnnual, otherDebtMo: pos(sc.items.carPayment), propTaxMo, heatMo: pos(sc.items.energy), strataMo: pos(sc.items.strata) });
+    return { buy, country: c, price, deposit: dep, purchase: pu, loan, payment, mortgageMo, interestY1, principalY1, propTaxMo, maintMo, lines, sections, totalMo, totalYr: totalMo * 12,
+      totalExMortgageMo: totalMo - mortgageMo, spentMo: totalMo - principalY1 / 12, housingMo, takeHomeMo: take, surplusMo, surplusYr: surplusMo * 12, savingsRatePct: div(surplusMo, take) * 100, housingPct: div(housingMo, take) * 100,
+      stressRate, stressPayment, stressSurplusMo: surplusMo - (stressPayment - payment), lender, eligible: pu ? pu.eligible : true, reason: pu ? pu.reason : '', cashToBuy: pu ? pu.upfront : 0, closing: pu ? pu.closing : 0 };
+  }
+
+  const verdictOf = (r, targetPct) => (!r.eligible ? 'notallowed' : r.takeHomeMo <= 0 ? 'noincome' : r.surplusMo < 0 ? 'short' : r.savingsRatePct < pos(targetPct) ? 'tight' : 'comfortable');
+
+  /** The same scenario bought at a range of prices with the same deposit. */
+  function ladder(sc, prices, targetPct) {
+    return prices.map((p) => {
+      const r = compute(Object.assign({}, sc, { tenure: 'buy', homePrice: p }));
+      return { price: p, loan: r.loan, ltvPct: div(r.loan, p) * 100, payment: r.payment, housingMo: r.housingMo, totalYr: r.totalYr, surplusMo: r.surplusMo, savingsRatePct: r.savingsRatePct, housingPct: r.housingPct,
+        cashToBuy: r.cashToBuy, closing: r.closing, insurance: r.purchase ? r.purchase.insurance.premium : 0, eligible: r.eligible, reason: r.reason, lenderPass: r.lender ? r.lender.pass : null, stressSurplusMo: r.stressSurplusMo, verdict: verdictOf(r, targetPct) };
+    });
+  }
+
+  /** Highest price (same deposit) that still leaves the given savings rate. null when no price does or there is no income. */
+  function maxPrice(sc, savingsPct) {
+    if (pos(sc.takeHomeMo) <= 0) return null;
+    const at = (p) => compute(Object.assign({}, sc, { tenure: 'buy', homePrice: p })).savingsRatePct;
+    let lo = Math.max(1, pos(sc.deposit)), hi = pos(sc.deposit) + 2e7;
+    if (at(lo) < savingsPct) return null;
+    if (at(hi) >= savingsPct) return hi;
+    for (let i = 0; i < 60; i++) { const mid = (lo + hi) / 2; if (at(mid) >= savingsPct) lo = mid; else hi = mid; }
+    return Math.floor(lo / 1000) * 1000;
+  }
+
+  /** Convert an amount in a scenario's currency for display. cur: 'local' | 'CAD' | 'AUD'. */
+  function convert(amount, country, cur, fxCadToAud) {
+    const fx = pos(fxCadToAud) || 1;
+    if (cur === 'CAD' && country === 'AU') return amount / fx;
+    if (cur === 'AUD' && country === 'CA') return amount * fx;
+    return amount;
+  }
+
+  // ---- Google Sheet layout: one row per figure, one column per scenario --------------------------------
+  const SET_ROWS = [['planYear', 'Plan year'], ['fxCadToAud', 'Exchange rate: 1 CAD in AUD'], ['inflCA', 'Inflation Canada % a year'], ['inflAU', 'Inflation Australia % a year'], ['targetSavingsPct', 'Savings-rate target %']];
+  const CALC_ROWS = [['mortgagePayment', 'Mortgage payment / month', (r) => r.payment], ['propTax', 'Property tax / council rates / month', (r) => r.propTaxMo], ['maint', 'Maintenance reserve / month', (r) => r.maintMo],
+    ['totalMonthly', 'TOTAL expenses / month', (r) => r.totalMo], ['totalYearly', 'TOTAL expenses / year', (r) => r.totalYr], ['leftOverMonthly', 'Left over / month', (r) => r.surplusMo], ['cashToBuy', 'Cash needed to buy', (r) => r.cashToBuy]];
+  function toSheetRows(plan) {
+    const sc = plan.scenarios, n = sc.length, blank = () => sc.map(() => '');
+    const rows = [['Key', 'Section', 'Item'].concat(sc.map((x) => x.name)).concat(['Notes'])];
+    rows.push(['#', 'How to use', 'Edit the numbers in the scenario columns (monthly amounts in that scenario\'s currency), then press Pull in WealthLens. Add a scenario by adding a column before Notes. Do not change the Key column. Rows starting with calc. are recalculated by the app and ignored on pull.'].concat(blank()).concat(['']));
+    SET_ROWS.forEach((s) => rows.push(['set.' + s[0], 'Settings', s[1]].concat(sc.map((x, i) => (i === 0 ? plan.settings[s[0]] : ''))).concat(['Applies to every scenario (first column only).'])));
+    PARAMS.forEach((p) => rows.push(['p.' + p[0], 'Scenario', p[1]].concat(sc.map((x) => (p[0] === 'firstHome' ? (x.firstHome ? 'yes' : 'no') : x[p[0]]))).concat([''])));
+    LINES.forEach((l) => rows.push(['i.' + l.k, l.sec, lineLabel(l, 'CA') + (typeof l.label === 'string' ? '' : ' / ' + l.label.AU) + (l.only ? ' (' + (l.only === 'buy' ? 'buyers' : 'renters') + ' only)' : '')].concat(sc.map((x) => Math.round(pos(x.items[l.k]) * 100) / 100)).concat([noteOf(plan, l.k)])));
+    const res = sc.map(compute);
+    CALC_ROWS.forEach((c) => rows.push(['calc.' + c[0], 'Calculated', c[1]].concat(res.map((r) => Math.round(c[2](r)))).concat(['Calculated by WealthLens on push.'])));
+    return rows.map((r) => r.slice(0, n + 4));
+  }
+  /** Read the sheet layout back. Returns { ok, error, scenarios, settings, notes, warnings }. */
+  function fromSheetRows(rows, plan) {
+    if (!Array.isArray(rows) || rows.length < 3 || !Array.isArray(rows[0])) return { ok: false, error: 'The sheet tab is empty or not in the expected layout.' };
+    const head = rows[0].map((h) => String(h === null || h === undefined ? '' : h).trim());
+    if (head[0].toLowerCase() !== 'key') return { ok: false, error: 'The first column must be "Key". Push from the app once to recreate the layout.' };
+    let last = head.length; const ni = head.map((h) => h.toLowerCase()).lastIndexOf('notes'); if (ni >= 3) last = ni;
+    const cols = []; for (let c = 3; c < last && cols.length < 8; c++) if (head[c]) cols.push(c);
+    if (!cols.length) return { ok: false, error: 'No scenario columns were found (they sit between "Item" and "Notes").' };
+    const raws = cols.map((c, i) => { const prev = plan.scenarios[i]; return Object.assign({}, prev ? JSON.parse(JSON.stringify(prev)) : { items: {} }, { name: head[c], id: prev ? prev.id : 'sheet' + (i + 1) }); });
+    const settings = Object.assign({}, plan.settings), notes = {}, warnings = []; let known = 0;
+    rows.slice(1).forEach((r) => {
+      if (!Array.isArray(r)) return; const key = String(r[0] === null || r[0] === undefined ? '' : r[0]).trim();
+      if (!key || key === '#' || key.indexOf('calc.') === 0) return;
+      const kind = key.slice(0, key.indexOf('.')), name = key.slice(key.indexOf('.') + 1);
+      if (kind === 'set' && SET_ROWS.some((s) => s[0] === name)) { if (String(r[cols[0]]).trim() !== '') settings[name] = money(r[cols[0]]); known++; }
+      else if (kind === 'p' && PARAMS.some((p) => p[0] === name)) { cols.forEach((c, i) => { const v = r[c]; if (v !== '' && v !== null && v !== undefined) raws[i][name] = v; }); known++; }
+      else if (kind === 'i' && LINE[name]) { cols.forEach((c, i) => { const v = r[c]; if (v !== '' && v !== null && v !== undefined) raws[i].items[name] = money(v); }); if (ni >= 3 && typeof r[ni] === 'string' && r[ni].trim()) notes[name] = r[ni]; known++; }
+      else warnings.push('Unknown row "' + str(key, 30) + '" ignored.');
+    });
+    if (known < 5) return { ok: false, error: 'The Key column does not contain WealthLens keys. Push from the app once to recreate the layout.' };
+    const out = sanitizePlan({ settings, scenarios: raws, notes, selected: plan.selected });
+    return { ok: true, scenarios: out.scenarios, settings: out.settings, notes: out.notes, warnings: warnings.slice(0, 8) };
+  }
+  /** History as a flat table for the sheet (view only). */
+  function historyRows(plan) {
+    const rows = [['Year', 'Category', 'Total', 'Planner category']];
+    if (plan.history) plan.history.years.forEach((y) => { y.rows.forEach((r) => rows.push([y.year, r.category, Math.round(r.total), r.canon])); rows.push([y.year, 'TOTAL', Math.round(y.total), '']); });
+    return rows;
+  }
+
+  WL.expenses = { SECTIONS, CANON, LINES, PARAMS, TEMPLATES, DEFAULT_SETTINGS, lineLabel, canonOf, parseHistoryCsv, baselineOf, projectionFactor, derive, scenarioFromTemplate, defaultPlan, sanitizeScenario, sanitizePlan, noteOf,
+    compute, verdictOf, ladder, maxPrice, convert, toSheetRows, fromSheetRows, historyRows, money };
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
 // ---- engine/assistant.js
 /* WealthLens engine — decision assistant and glossary (pure).
  *
@@ -2647,7 +2974,7 @@ body.printing #print-root { display: block; max-width: 760px; margin: 0 auto; pa
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 
 // ---- embedded Code.gs (shown on the Settings page so it can be copied into Apps Script)
-(function (r) { r.WL.CODE_GS = "/**\n * WealthLens — Google Sheets sync (Apps Script web app), API version 3.\n *\n * SETUP (once)\n *   1. Create a new Google Sheet in YOUR Google account. Extensions → Apps Script.\n *   2. Replace the default code with this whole file. Save.\n *   3. In the editor choose the function \"setup\" and press Run. Approve the permission prompt\n *      (the script only touches this one spreadsheet). Open \"Execution log\" and copy the token.\n *   4. Deploy → New deployment → type \"Web app\". Execute as: Me. Who has access: Anyone.\n *      Copy the web app URL (it ends in /exec).\n *   5. In WealthLens → Settings → Google Sheets sync, paste the URL and the token.\n *\n * SECURITY\n *   \"Anyone\" access is required so the browser can reach the script without a Google login,\n *   which means the URL alone must not be enough. Every request must carry the secret token\n *   created by setup(). Keep the URL and token private; never commit them to a repository.\n *   To revoke access, run \"rotateToken\" and paste the new token into the app.\n *\n * WHAT IT STORES (all inside this spreadsheet)\n *   WL_Data            the full backup as JSON, split across cells (source of truth)\n *   WL_Meta            schema version, revision counter, timestamp, device, checksum\n *   WL_Backups         the previous 30 versions (a push never destroys the last copy)\n *   Profile_&_Inputs   readable copy of the inputs        (rewritten on every push)\n *   Saved_Scenarios    readable list of saved scenarios   (rewritten on every push)\n *   Comparison_Ledger  readable rent-vs-buy ledger        (rewritten on every push)\n *   Editing the readable sheets does NOT change what the app pulls; they are for viewing.\n *   Cells in WL_Data / WL_Meta / WL_Backups start with \"~\" so Sheets keeps them as plain text.\n */\n\nvar WL_API_VERSION = 3;\nvar WL_MIN_SCHEMA = 3;\nvar WL_CHUNK = 40000;       // characters per cell (the Sheets limit is 50,000)\nvar WL_KEEP_BACKUPS = 30;\nvar WL_MAX_BODY = 4000000;  // refuse absurd payloads\nvar WL_MARK = '~';          // text marker: stops Sheets from parsing a cell as a formula, number or date\n\n/** Run once from the editor. Creates the secret token and prints it to the execution log. */\nfunction setup() {\n  var props = PropertiesService.getScriptProperties();\n  var token = props.getProperty('WL_TOKEN');\n  if (!token) { token = wlNewToken_(); props.setProperty('WL_TOKEN', token); }\n  Logger.log('WealthLens sync token (paste into the app, keep it private): ' + token);\n  return token;\n}\n\n/** Run from the editor to invalidate the old token and create a new one. */\nfunction rotateToken() {\n  var token = wlNewToken_();\n  PropertiesService.getScriptProperties().setProperty('WL_TOKEN', token);\n  Logger.log('New WealthLens sync token: ' + token);\n  return token;\n}\n\nfunction wlNewToken_() { return (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''); }\n\n/** GET never returns data. It only identifies the service so the app can check the URL. */\nfunction doGet(e) {\n  return wlJson_({ ok: true, service: 'WealthLens', apiVersion: WL_API_VERSION, message: 'Use the WealthLens app to sync. Data is only returned to POST requests that carry the token.' });\n}\n\nfunction doPost(e) {\n  var req;\n  try {\n    var body = e && e.postData && e.postData.contents;\n    if (!body) return wlJson_({ ok: false, code: 'bad_request', error: 'Empty request.' });\n    if (body.length > WL_MAX_BODY) return wlJson_({ ok: false, code: 'too_large', error: 'Request is too large.' });\n    req = JSON.parse(body);\n  } catch (err) {\n    return wlJson_({ ok: false, code: 'bad_request', error: 'Request is not valid JSON.' });\n  }\n  var expected = PropertiesService.getScriptProperties().getProperty('WL_TOKEN');\n  if (!expected) return wlJson_({ ok: false, code: 'not_setup', error: 'Run the setup function in the Apps Script editor first.' });\n  if (!req || typeof req.token !== 'string' || !wlSafeEqual_(req.token, expected)) return wlJson_({ ok: false, code: 'unauthorized', error: 'Wrong or missing token.' });\n\n  var lock = LockService.getScriptLock();\n  try { lock.waitLock(20000); } catch (err) { return wlJson_({ ok: false, code: 'busy', error: 'Another sync is in progress. Try again in a moment.' }); }\n  try {\n    var ss = SpreadsheetApp.getActiveSpreadsheet();\n    if (req.action === 'ping') return wlJson_(wlMerge_({ ok: true, apiVersion: WL_API_VERSION }, wlReadMeta_(ss)));\n    if (req.action === 'pull') return wlJson_(wlPull_(ss));\n    if (req.action === 'push') return wlJson_(wlPush_(ss, req));\n    return wlJson_({ ok: false, code: 'bad_request', error: 'Unknown action.' });\n  } catch (err) {\n    return wlJson_({ ok: false, code: 'server_error', error: String(err && err.message || err) });\n  } finally {\n    lock.releaseLock();\n  }\n}\n\n// ---------------------------------------------------------------------------------- actions\n\nfunction wlPull_(ss) {\n  var meta = wlReadMeta_(ss);\n  var text = wlReadChunks_(ss);\n  if (!text) return wlMerge_({ ok: true, apiVersion: WL_API_VERSION, empty: true }, meta);\n  var payload;\n  try { payload = JSON.parse(text); } catch (err) { return { ok: false, code: 'corrupt', error: 'The data stored in the sheet could not be read. Restore a row from WL_Backups.' }; }\n  return wlMerge_({ ok: true, apiVersion: WL_API_VERSION, payload: payload }, meta);\n}\n\nfunction wlPush_(ss, req) {\n  var p = req.payload;\n  var problem = wlValidate_(p);\n  if (problem) return { ok: false, code: 'invalid', error: problem };\n  var meta = wlReadMeta_(ss);\n  var checksum = String(p.checksum || '');\n\n  // Duplicate prevention: identical content is not written again.\n  if (meta.revision > 0 && checksum && checksum === meta.checksum) return wlMerge_({ ok: true, status: 'unchanged', apiVersion: WL_API_VERSION }, meta);\n\n  // Conflict handling: the sheet changed since this device last synced.\n  var base = Number(req.baseRevision) || 0;\n  if (meta.revision > 0 && base !== meta.revision && req.force !== true) {\n    return wlMerge_({ ok: false, code: 'conflict', error: 'The sheet holds a different version than this device last synced.', apiVersion: WL_API_VERSION }, meta);\n  }\n\n  var previous = wlReadChunks_(ss);\n  if (previous) wlAppendBackup_(ss, meta, previous);\n\n  var text = JSON.stringify(p);\n  wlWriteChunks_(ss, text);\n  var next = { schemaVersion: Number(p.schemaVersion), revision: meta.revision + 1, updatedAt: new Date().toISOString(), deviceId: String(p.deviceId || '').slice(0, 64), checksum: checksum, chars: text.length };\n  wlWriteMeta_(ss, next);\n\n  var warnings = [];\n  try { wlWriteReadable_(ss, p, req.ledger); } catch (err) { warnings.push('Data saved, but the readable sheets could not be refreshed: ' + String(err && err.message || err)); }\n  return wlMerge_({ ok: true, status: 'saved', apiVersion: WL_API_VERSION, warnings: warnings }, next);\n}\n\n/** Returns an error message, or '' when the payload is acceptable. */\nfunction wlValidate_(p) {\n  if (!p || typeof p !== 'object' || Array.isArray(p)) return 'Payload is missing.';\n  if (p.app !== 'WealthLens') return 'Payload is not a WealthLens backup.';\n  var v = Number(p.schemaVersion);\n  if (!(v >= WL_MIN_SCHEMA)) return 'Unsupported schema version: ' + p.schemaVersion + '.';\n  if (!p.state || typeof p.state !== 'object' || Array.isArray(p.state)) return 'Payload has no inputs.';\n  if (p.scenarios !== undefined && !Array.isArray(p.scenarios)) return 'Scenarios must be a list.';\n  if (Object.keys(p.state).length > 1000) return 'Too many input fields.';\n  return '';\n}\n\n// ---------------------------------------------------------------------------------- storage\n\nfunction wlSheet_(ss, name) { return ss.getSheetByName(name) || ss.insertSheet(name); }\nfunction wlUnmark_(v) { var s = String(v); return s.charAt(0) === WL_MARK ? s.slice(1) : s; }\n\nfunction wlReadMeta_(ss) {\n  var out = { schemaVersion: 0, revision: 0, updatedAt: '', deviceId: '', checksum: '', chars: 0 };\n  var sh = ss.getSheetByName('WL_Meta');\n  if (!sh || sh.getLastRow() < 1) return out;\n  var rows = sh.getRange(1, 1, sh.getLastRow(), 2).getValues();\n  for (var i = 0; i < rows.length; i++) {\n    var k = String(rows[i][0]), v = wlUnmark_(rows[i][1]);\n    if (k in out) out[k] = typeof out[k] === 'number' ? Number(v) || 0 : v;\n  }\n  return out;\n}\n\nfunction wlWriteMeta_(ss, meta) {\n  var sh = wlSheet_(ss, 'WL_Meta');\n  var rows = [];\n  for (var k in meta) rows.push([k, WL_MARK + String(meta[k])]);\n  sh.clearContents();\n  sh.getRange(1, 1, rows.length, 2).setValues(rows);\n}\n\nfunction wlReadChunks_(ss) {\n  var sh = ss.getSheetByName('WL_Data');\n  if (!sh || sh.getLastRow() < 1) return '';\n  var rows = sh.getRange(1, 1, sh.getLastRow(), 1).getValues();\n  var s = '';\n  for (var i = 0; i < rows.length; i++) s += wlUnmark_(rows[i][0]);\n  return s;\n}\n\nfunction wlChunks_(text) {\n  var out = [];\n  for (var i = 0; i < text.length; i += WL_CHUNK) out.push(WL_MARK + text.substr(i, WL_CHUNK));\n  return out;\n}\n\nfunction wlWriteChunks_(ss, text) {\n  var sh = wlSheet_(ss, 'WL_Data');\n  var rows = wlChunks_(text).map(function (c) { return [c]; });\n  sh.clearContents();\n  sh.getRange(1, 1, rows.length, 1).setValues(rows);\n}\n\nfunction wlAppendBackup_(ss, meta, text) {\n  var sh = wlSheet_(ss, 'WL_Backups');\n  if (sh.getLastRow() < 1) sh.appendRow(['Replaced at', 'Revision', 'Written at', 'Device', 'Checksum', 'Data: JSON, joined across the cells to the right (drop the leading ~ of each cell)']);\n  var row = [WL_MARK + new Date().toISOString(), meta.revision, WL_MARK + meta.updatedAt, WL_MARK + meta.deviceId, WL_MARK + meta.checksum];\n  wlChunks_(text).forEach(function (c) { row.push(c); });\n  sh.appendRow(row);\n  var extra = sh.getLastRow() - 1 - WL_KEEP_BACKUPS;\n  if (extra > 0) sh.deleteRows(2, extra);\n}\n\n// ---------------------------------------------------------------------------------- readable sheets\n\n/** Strings that a spreadsheet would treat as a formula are stored as plain text. */\nfunction wlCell_(v) {\n  if (v === null || v === undefined) return '';\n  if (typeof v === 'number') return isFinite(v) ? v : '';\n  if (typeof v === 'boolean') return v ? 'true' : 'false';\n  var s = String(v).slice(0, 2000);\n  return /^[=+\\-@\\t\\r']/.test(s) ? \"'\" + s : s;\n}\n\nfunction wlWriteTable_(ss, name, rows) {\n  var sh = wlSheet_(ss, name);\n  sh.clearContents();\n  if (!rows.length) return;\n  var width = 0, i;\n  for (i = 0; i < rows.length; i++) width = Math.max(width, rows[i].length);\n  var grid = rows.map(function (r) { var out = []; for (var j = 0; j < width; j++) out.push(wlCell_(r[j])); return out; });\n  sh.getRange(1, 1, grid.length, width).setValues(grid);\n}\n\nfunction wlWriteReadable_(ss, p, ledger) {\n  var rows = [['Field', 'Value'], ['(view only: edits here are not pulled back into the app)', '']];\n  Object.keys(p.state).sort().forEach(function (k) { rows.push([k, p.state[k]]); });\n  wlWriteTable_(ss, 'Profile_&_Inputs', rows);\n\n  var sc = [['Name', 'Saved at', 'Country', 'Region', 'Home price', 'Deposit %', 'Mortgage rate %', 'Monthly rent', 'Horizon (years)']];\n  (p.scenarios || []).slice(0, 500).forEach(function (x) {\n    var s = (x && x.state) || {};\n    sc.push([x && x.name, x && x.savedAt, s.country, s.region, s.homePrice, s.downPaymentPct, s.mortgageRate, s.monthlyRent, s.rvbHorizon]);\n  });\n  wlWriteTable_(ss, 'Saved_Scenarios', sc);\n\n  if (Array.isArray(ledger) && ledger.length && ledger.length <= 200) {\n    wlWriteTable_(ss, 'Comparison_Ledger', ledger.filter(function (r) { return Array.isArray(r); }).map(function (r) { return r.slice(0, 40); }));\n  }\n}\n\n// ---------------------------------------------------------------------------------- helpers\n\nfunction wlMerge_(a, b) { for (var k in b) a[k] = b[k]; return a; }\n\n/** Compares every character regardless of where the first difference is. */\nfunction wlSafeEqual_(a, b) {\n  var diff = a.length ^ b.length;\n  for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ (b.length ? b.charCodeAt(i % b.length) : 0);\n  return diff === 0;\n}\n\nfunction wlJson_(obj) {\n  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);\n}\n"; r.WL.VERSION = "3.0.0"; r.WL.BUILD_DATE = "2026-12-17"; })(typeof globalThis !== "undefined" ? globalThis : this);
+(function (r) { r.WL.CODE_GS = "/**\n * WealthLens — Google Sheets sync (Apps Script web app), API version 3.\n *\n * SETUP (once)\n *   1. Create a new Google Sheet in YOUR Google account. Extensions → Apps Script.\n *   2. Replace the default code with this whole file. Save.\n *   3. In the editor choose the function \"setup\" and press Run. Approve the permission prompt\n *      (the script only touches this one spreadsheet). Open \"Execution log\" and copy the token.\n *   4. Deploy → New deployment → type \"Web app\". Execute as: Me. Who has access: Anyone.\n *      Copy the web app URL (it ends in /exec).\n *   5. In WealthLens → Settings → Google Sheets sync, paste the URL and the token.\n *\n * SECURITY\n *   \"Anyone\" access is required so the browser can reach the script without a Google login,\n *   which means the URL alone must not be enough. Every request must carry the secret token\n *   created by setup(). Keep the URL and token private; never commit them to a repository.\n *   To revoke access, run \"rotateToken\" and paste the new token into the app.\n *\n * WHAT IT STORES (all inside this spreadsheet)\n *   WL_Data            the full backup as JSON, split across cells (source of truth)\n *   WL_Meta            schema version, revision counter, timestamp, device, checksum\n *   WL_Backups         the previous 30 versions (a push never destroys the last copy)\n *   Profile_&_Inputs   readable copy of the inputs        (rewritten on every push)\n *   Saved_Scenarios    readable list of saved scenarios   (rewritten on every push)\n *   Comparison_Ledger  readable rent-vs-buy ledger        (rewritten on every push)\n *   Expense_Scenarios  expense planner: one row per figure, one column per scenario. EDITABLE:\n *                      change the numbers here (by hand or with the Sheets assistant), then Pull in the app.\n *   Expense_History    your imported spending history (view only)\n *   Editing the readable sheets does NOT change what the app pulls; they are for viewing.\n *   Cells in WL_Data / WL_Meta / WL_Backups start with \"~\" so Sheets keeps them as plain text.\n */\n\nvar WL_API_VERSION = 3;\nvar WL_MIN_SCHEMA = 3;\nvar WL_CHUNK = 40000;       // characters per cell (the Sheets limit is 50,000)\nvar WL_KEEP_BACKUPS = 30;\nvar WL_MAX_BODY = 4000000;  // refuse absurd payloads\nvar WL_MARK = '~';          // text marker: stops Sheets from parsing a cell as a formula, number or date\n\n/** Run once from the editor. Creates the secret token and prints it to the execution log. */\nfunction setup() {\n  var props = PropertiesService.getScriptProperties();\n  var token = props.getProperty('WL_TOKEN');\n  if (!token) { token = wlNewToken_(); props.setProperty('WL_TOKEN', token); }\n  Logger.log('WealthLens sync token (paste into the app, keep it private): ' + token);\n  return token;\n}\n\n/** Run from the editor to invalidate the old token and create a new one. */\nfunction rotateToken() {\n  var token = wlNewToken_();\n  PropertiesService.getScriptProperties().setProperty('WL_TOKEN', token);\n  Logger.log('New WealthLens sync token: ' + token);\n  return token;\n}\n\nfunction wlNewToken_() { return (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''); }\n\n/** GET never returns data. It only identifies the service so the app can check the URL. */\nfunction doGet(e) {\n  return wlJson_({ ok: true, service: 'WealthLens', apiVersion: WL_API_VERSION, message: 'Use the WealthLens app to sync. Data is only returned to POST requests that carry the token.' });\n}\n\nfunction doPost(e) {\n  var req;\n  try {\n    var body = e && e.postData && e.postData.contents;\n    if (!body) return wlJson_({ ok: false, code: 'bad_request', error: 'Empty request.' });\n    if (body.length > WL_MAX_BODY) return wlJson_({ ok: false, code: 'too_large', error: 'Request is too large.' });\n    req = JSON.parse(body);\n  } catch (err) {\n    return wlJson_({ ok: false, code: 'bad_request', error: 'Request is not valid JSON.' });\n  }\n  var expected = PropertiesService.getScriptProperties().getProperty('WL_TOKEN');\n  if (!expected) return wlJson_({ ok: false, code: 'not_setup', error: 'Run the setup function in the Apps Script editor first.' });\n  if (!req || typeof req.token !== 'string' || !wlSafeEqual_(req.token, expected)) return wlJson_({ ok: false, code: 'unauthorized', error: 'Wrong or missing token.' });\n\n  var lock = LockService.getScriptLock();\n  try { lock.waitLock(20000); } catch (err) { return wlJson_({ ok: false, code: 'busy', error: 'Another sync is in progress. Try again in a moment.' }); }\n  try {\n    var ss = SpreadsheetApp.getActiveSpreadsheet();\n    if (req.action === 'ping') return wlJson_(wlMerge_({ ok: true, apiVersion: WL_API_VERSION }, wlReadMeta_(ss)));\n    if (req.action === 'pull') return wlJson_(wlPull_(ss));\n    if (req.action === 'push') return wlJson_(wlPush_(ss, req));\n    if (req.action === 'pull_expenses') return wlJson_(wlPullExpenses_(ss));\n    if (req.action === 'push_expenses') return wlJson_(wlPushExpenses_(ss, req));\n    return wlJson_({ ok: false, code: 'bad_request', error: 'Unknown action.' });\n  } catch (err) {\n    return wlJson_({ ok: false, code: 'server_error', error: String(err && err.message || err) });\n  } finally {\n    lock.releaseLock();\n  }\n}\n\n// ---------------------------------------------------------------------------------- actions\n\nfunction wlPull_(ss) {\n  var meta = wlReadMeta_(ss);\n  var text = wlReadChunks_(ss);\n  if (!text) return wlMerge_({ ok: true, apiVersion: WL_API_VERSION, empty: true }, meta);\n  var payload;\n  try { payload = JSON.parse(text); } catch (err) { return { ok: false, code: 'corrupt', error: 'The data stored in the sheet could not be read. Restore a row from WL_Backups.' }; }\n  return wlMerge_({ ok: true, apiVersion: WL_API_VERSION, payload: payload }, meta);\n}\n\nfunction wlPush_(ss, req) {\n  var p = req.payload;\n  var problem = wlValidate_(p);\n  if (problem) return { ok: false, code: 'invalid', error: problem };\n  var meta = wlReadMeta_(ss);\n  var checksum = String(p.checksum || '');\n\n  // Duplicate prevention: identical content is not written again.\n  if (meta.revision > 0 && checksum && checksum === meta.checksum) return wlMerge_({ ok: true, status: 'unchanged', apiVersion: WL_API_VERSION }, meta);\n\n  // Conflict handling: the sheet changed since this device last synced.\n  var base = Number(req.baseRevision) || 0;\n  if (meta.revision > 0 && base !== meta.revision && req.force !== true) {\n    return wlMerge_({ ok: false, code: 'conflict', error: 'The sheet holds a different version than this device last synced.', apiVersion: WL_API_VERSION }, meta);\n  }\n\n  var previous = wlReadChunks_(ss);\n  if (previous) wlAppendBackup_(ss, meta, previous);\n\n  var text = JSON.stringify(p);\n  wlWriteChunks_(ss, text);\n  var next = { schemaVersion: Number(p.schemaVersion), revision: meta.revision + 1, updatedAt: new Date().toISOString(), deviceId: String(p.deviceId || '').slice(0, 64), checksum: checksum, chars: text.length };\n  wlWriteMeta_(ss, next);\n\n  var warnings = [];\n  try { wlWriteReadable_(ss, p, req.ledger); } catch (err) { warnings.push('Data saved, but the readable sheets could not be refreshed: ' + String(err && err.message || err)); }\n  return wlMerge_({ ok: true, status: 'saved', apiVersion: WL_API_VERSION, warnings: warnings }, next);\n}\n\n/** Returns an error message, or '' when the payload is acceptable. */\nfunction wlValidate_(p) {\n  if (!p || typeof p !== 'object' || Array.isArray(p)) return 'Payload is missing.';\n  if (p.app !== 'WealthLens') return 'Payload is not a WealthLens backup.';\n  var v = Number(p.schemaVersion);\n  if (!(v >= WL_MIN_SCHEMA)) return 'Unsupported schema version: ' + p.schemaVersion + '.';\n  if (!p.state || typeof p.state !== 'object' || Array.isArray(p.state)) return 'Payload has no inputs.';\n  if (p.scenarios !== undefined && !Array.isArray(p.scenarios)) return 'Scenarios must be a list.';\n  if (Object.keys(p.state).length > 1000) return 'Too many input fields.';\n  return '';\n}\n\n// ---------------------------------------------------------------------------------- expense planner\n\nvar WL_EXP_MAX_ROWS = 400;\nvar WL_EXP_MAX_COLS = 16;\n\n/** Returns the Expense_Scenarios tab as rows of values (formulas come back as their results). */\nfunction wlPullExpenses_(ss) {\n  var sh = ss.getSheetByName('Expense_Scenarios');\n  if (!sh || sh.getLastRow() < 1) return { ok: true, apiVersion: WL_API_VERSION, empty: true, rows: [] };\n  var nr = Math.min(sh.getLastRow(), WL_EXP_MAX_ROWS), nc = Math.min(sh.getLastColumn(), WL_EXP_MAX_COLS);\n  var rows = sh.getRange(1, 1, nr, nc).getValues().map(function (r) {\n    return r.map(function (v) { return v instanceof Date ? v.toISOString() : (typeof v === 'number' || typeof v === 'boolean') ? v : String(v).slice(0, 2000); });\n  });\n  return { ok: true, apiVersion: WL_API_VERSION, empty: false, rows: rows };\n}\n\nfunction wlExpTableProblem_(rows) {\n  if (!Array.isArray(rows) || !rows.length) return 'Table is missing.';\n  if (rows.length > WL_EXP_MAX_ROWS) return 'Too many rows.';\n  for (var i = 0; i < rows.length; i++) if (!Array.isArray(rows[i]) || rows[i].length > WL_EXP_MAX_COLS) return 'Row ' + (i + 1) + ' is not valid.';\n  return '';\n}\n\n/** Rewrites Expense_Scenarios (and, when sent, Expense_History). Nothing else in the spreadsheet is touched. */\nfunction wlPushExpenses_(ss, req) {\n  var problem = wlExpTableProblem_(req.rows);\n  if (!problem && String(req.rows[0][0]).toLowerCase() !== 'key') problem = 'The first column must be \"Key\".';\n  if (!problem && req.history !== undefined && req.history !== null) problem = wlExpTableProblem_(req.history);\n  if (problem) return { ok: false, code: 'invalid', error: problem };\n  wlWriteTable_(ss, 'Expense_Scenarios', req.rows);\n  if (req.history) wlWriteTable_(ss, 'Expense_History', req.history);\n  return { ok: true, apiVersion: WL_API_VERSION, status: 'saved', rows: req.rows.length, updatedAt: new Date().toISOString() };\n}\n\n// ---------------------------------------------------------------------------------- storage\n\nfunction wlSheet_(ss, name) { return ss.getSheetByName(name) || ss.insertSheet(name); }\nfunction wlUnmark_(v) { var s = String(v); return s.charAt(0) === WL_MARK ? s.slice(1) : s; }\n\nfunction wlReadMeta_(ss) {\n  var out = { schemaVersion: 0, revision: 0, updatedAt: '', deviceId: '', checksum: '', chars: 0 };\n  var sh = ss.getSheetByName('WL_Meta');\n  if (!sh || sh.getLastRow() < 1) return out;\n  var rows = sh.getRange(1, 1, sh.getLastRow(), 2).getValues();\n  for (var i = 0; i < rows.length; i++) {\n    var k = String(rows[i][0]), v = wlUnmark_(rows[i][1]);\n    if (k in out) out[k] = typeof out[k] === 'number' ? Number(v) || 0 : v;\n  }\n  return out;\n}\n\nfunction wlWriteMeta_(ss, meta) {\n  var sh = wlSheet_(ss, 'WL_Meta');\n  var rows = [];\n  for (var k in meta) rows.push([k, WL_MARK + String(meta[k])]);\n  sh.clearContents();\n  sh.getRange(1, 1, rows.length, 2).setValues(rows);\n}\n\nfunction wlReadChunks_(ss) {\n  var sh = ss.getSheetByName('WL_Data');\n  if (!sh || sh.getLastRow() < 1) return '';\n  var rows = sh.getRange(1, 1, sh.getLastRow(), 1).getValues();\n  var s = '';\n  for (var i = 0; i < rows.length; i++) s += wlUnmark_(rows[i][0]);\n  return s;\n}\n\nfunction wlChunks_(text) {\n  var out = [];\n  for (var i = 0; i < text.length; i += WL_CHUNK) out.push(WL_MARK + text.substr(i, WL_CHUNK));\n  return out;\n}\n\nfunction wlWriteChunks_(ss, text) {\n  var sh = wlSheet_(ss, 'WL_Data');\n  var rows = wlChunks_(text).map(function (c) { return [c]; });\n  sh.clearContents();\n  sh.getRange(1, 1, rows.length, 1).setValues(rows);\n}\n\nfunction wlAppendBackup_(ss, meta, text) {\n  var sh = wlSheet_(ss, 'WL_Backups');\n  if (sh.getLastRow() < 1) sh.appendRow(['Replaced at', 'Revision', 'Written at', 'Device', 'Checksum', 'Data: JSON, joined across the cells to the right (drop the leading ~ of each cell)']);\n  var row = [WL_MARK + new Date().toISOString(), meta.revision, WL_MARK + meta.updatedAt, WL_MARK + meta.deviceId, WL_MARK + meta.checksum];\n  wlChunks_(text).forEach(function (c) { row.push(c); });\n  sh.appendRow(row);\n  var extra = sh.getLastRow() - 1 - WL_KEEP_BACKUPS;\n  if (extra > 0) sh.deleteRows(2, extra);\n}\n\n// ---------------------------------------------------------------------------------- readable sheets\n\n/** Strings that a spreadsheet would treat as a formula are stored as plain text. */\nfunction wlCell_(v) {\n  if (v === null || v === undefined) return '';\n  if (typeof v === 'number') return isFinite(v) ? v : '';\n  if (typeof v === 'boolean') return v ? 'true' : 'false';\n  var s = String(v).slice(0, 2000);\n  return /^[=+\\-@\\t\\r']/.test(s) ? \"'\" + s : s;\n}\n\nfunction wlWriteTable_(ss, name, rows) {\n  var sh = wlSheet_(ss, name);\n  sh.clearContents();\n  if (!rows.length) return;\n  var width = 0, i;\n  for (i = 0; i < rows.length; i++) width = Math.max(width, rows[i].length);\n  var grid = rows.map(function (r) { var out = []; for (var j = 0; j < width; j++) out.push(wlCell_(r[j])); return out; });\n  sh.getRange(1, 1, grid.length, width).setValues(grid);\n}\n\nfunction wlWriteReadable_(ss, p, ledger) {\n  var rows = [['Field', 'Value'], ['(view only: edits here are not pulled back into the app)', '']];\n  Object.keys(p.state).sort().forEach(function (k) { rows.push([k, p.state[k]]); });\n  wlWriteTable_(ss, 'Profile_&_Inputs', rows);\n\n  var sc = [['Name', 'Saved at', 'Country', 'Region', 'Home price', 'Deposit %', 'Mortgage rate %', 'Monthly rent', 'Horizon (years)']];\n  (p.scenarios || []).slice(0, 500).forEach(function (x) {\n    var s = (x && x.state) || {};\n    sc.push([x && x.name, x && x.savedAt, s.country, s.region, s.homePrice, s.downPaymentPct, s.mortgageRate, s.monthlyRent, s.rvbHorizon]);\n  });\n  wlWriteTable_(ss, 'Saved_Scenarios', sc);\n\n  if (Array.isArray(ledger) && ledger.length && ledger.length <= 200) {\n    wlWriteTable_(ss, 'Comparison_Ledger', ledger.filter(function (r) { return Array.isArray(r); }).map(function (r) { return r.slice(0, 40); }));\n  }\n}\n\n// ---------------------------------------------------------------------------------- helpers\n\nfunction wlMerge_(a, b) { for (var k in b) a[k] = b[k]; return a; }\n\n/** Compares every character regardless of where the first difference is. */\nfunction wlSafeEqual_(a, b) {\n  var diff = a.length ^ b.length;\n  for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ (b.length ? b.charCodeAt(i % b.length) : 0);\n  return diff === 0;\n}\n\nfunction wlJson_(obj) {\n  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);\n}\n"; r.WL.VERSION = "3.0.0"; r.WL.BUILD_DATE = "2026-12-23"; })(typeof globalThis !== "undefined" ? globalThis : this);
 // ---- ui/charts.js
 /* WealthLens UI — dependency-free SVG charts (line, columns, horizontal bars, segmented bar).
  * Colours are CSS custom properties, so light/dark themes and print swap without re-rendering. */
@@ -3108,7 +3435,7 @@ body.printing #print-root { display: block; max-width: 760px; margin: 0 auto; pa
     dashboard: 'M3 3h7v9H3zM14 3h7v5h-7zM14 12h7v9h-7zM3 16h7v5H3z', profile: 'M12 12a4 4 0 100-8 4 4 0 000 8zM4 21a8 8 0 0116 0', rentbuy: 'M12 3v18M5 7h14M5 7l-3 7a3 3 0 006 0zM19 7l-3 7a3 3 0 006 0zM8 21h8',
     mortgage: 'M3 11l9-7 9 7M5 10v10h14V10M10 20v-6h4v6', costs: 'M6 2h12v20l-3-2-3 2-3-2-3 2zM9 7h6M9 11h6M9 15h4', optimise: 'M4 20l6-6 4 4 6-10M14 8h6v6',
     invest: 'M3 20h18M6 16v-5M11 16V7M16 16v-8M21 16V4', rental: 'M3 21h18M5 21V5l7-3 7 3v16M9 9h2M13 9h2M9 13h2M13 13h2M10 21v-4h4v4', wealth: 'M12 2v20M17 6.5C17 4.6 14.8 4 12 4S7 5 7 7.5 9.5 11 12 11.5s5 1.5 5 4-2.2 3.5-5 3.5-5-.9-5-2.5',
-    equity: 'M12 3a9 9 0 100 18 9 9 0 000-18zM12 7v5l3 2', scenarios: 'M4 4v16h16M8 14l3-3 3 2 5-6', market: 'M3 12h4l3-8 4 16 3-8h4', assistant: 'M4 5h16v11H9l-5 4z', settings: 'M12 8a4 4 0 100 8 4 4 0 000-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2'
+    equity: 'M12 3a9 9 0 100 18 9 9 0 000-18zM12 7v5l3 2', scenarios: 'M4 4v16h16M8 14l3-3 3 2 5-6', market: 'M3 12h4l3-8 4 16 3-8h4', assistant: 'M4 5h16v11H9l-5 4z', expenses: 'M3 7h18v12H3zM3 11h18M7 15h4M16 3v4M8 3v4', expenseref: 'M4 4h16v16H4zM4 9h16M4 14h16M10 4v16', settings: 'M12 8a4 4 0 100 8 4 4 0 000-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2'
   };
   function buildNav() {
     const groups = [];
@@ -3738,6 +4065,346 @@ body.printing #print-root { display: block; max-width: 760px; margin: 0 auto; pa
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 
+// ---- ui/pages-expenses.js
+/* WealthLens UI — Budget: "Yearly Expenses" (slider planner) and "Expense Scenarios" (reference sheet + Google Sheet link).
+ *
+ * The plan lives in its own storage key and never changes the WealthLens inputs unless the user presses
+ * "Apply to WealthLens plan" and confirms. Inputs here use data-x (not data-k), so "Reset to 0" leaves them alone.
+ */
+(function (root) {
+  'use strict';
+  const WL = root.WL, app = WL.app, ui = WL.ui, F = WL.fmt, m = WL.model, R = WL.rules, C = WL.charts, E = WL.expenses, esc = F.esc;
+  const { num, pos, div } = WL.core;
+  const KEY = 'wealthlens_v3_expenses', UNDO = KEY + '_undo', TAB = 'Expense_Scenarios';
+  const el = (id) => document.getElementById(id);
+  const box = (id, cls) => '<div id="' + id + '"' + (cls ? ' class="' + cls + '"' : '') + '></div>';
+  const hash = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); } return (h >>> 0).toString(16); };
+
+  // ---- storage ---------------------------------------------------------------------------------------------
+  const X = { plan: null, meta: { lastSyncAt: '', lastSig: '' }, status: '', tone: '', filter: '', period: 'mo', _t: 0 };
+  function load() {
+    let raw = null; const txt = WL.storage.get(KEY);
+    if (txt) { try { raw = JSON.parse(txt); } catch (e) { WL.storage.set(KEY + '_unreadable', txt); X.status = 'The saved expense plan could not be read; the built-in example is shown and a copy of the unreadable data was kept.'; X.tone = 'bad'; } }
+    X.plan = raw && raw.plan ? E.sanitizePlan(raw.plan) : E.defaultPlan();
+    if (raw && raw.meta && typeof raw.meta === 'object') X.meta = { lastSyncAt: String(raw.meta.lastSyncAt || ''), lastSig: String(raw.meta.lastSig || '') };
+  }
+  function saveNow() { clearTimeout(X._t); X._t = 0; X.plan.updatedAt = new Date().toISOString(); WL.storage.set(KEY, JSON.stringify({ plan: X.plan, meta: X.meta })); }
+  function saveSoon() { clearTimeout(X._t); X._t = setTimeout(saveNow, 300); }
+  function keepUndo(why) { WL.storage.set(UNDO, JSON.stringify({ at: new Date().toISOString(), why, plan: X.plan })); }
+  function replacePlan(next, why) { keepUndo(why); X.plan = E.sanitizePlan(next); X.plan.sample = false; saveNow(); app.render(true); }
+  const P = () => { if (!X.plan) load(); return X.plan; };
+  const cur = () => { const p = P(); return p.scenarios.find((s) => s.id === p.selected) || p.scenarios[0]; };
+  const sig = (p) => hash(JSON.stringify({ sc: p.scenarios.map((s) => Object.assign({}, s, { id: '' })), st: ['planYear', 'fxCadToAud', 'inflCA', 'inflAU', 'targetSavingsPct'].map((k) => p.settings[k]), n: E.LINES.map((l) => E.noteOf(p, l.k)) }));
+  WL.expensePlan = { get: P, key: KEY, reload: () => { X.plan = null; X.meta = { lastSyncAt: '', lastSig: '' }; P(); }, set: (p) => { X.plan = E.sanitizePlan(p); } };
+
+  // ---- formatting -------------------------------------------------------------------------------------------
+  const mon = (v, c, d) => F.money(v, c, d), cmp = (v, c) => F.compact(v, c);
+  const curName = (c) => (c === 'AU' ? 'AUD' : 'CAD');
+  const showCountry = (sc) => { const s = P().settings.showCur; return s === 'CAD' ? 'CA' : s === 'AUD' ? 'AU' : sc.country; };
+  const conv = (v, sc) => E.convert(v, sc.country, P().settings.showCur, P().settings.fxCadToAud);
+  const GROUPS = [['Housing', ['Housing'], 's1'], ['Home running', ['Utilities', 'Household'], 's2'], ['Food', ['Food'], 's3'], ['Children and health', ['Children', 'Health'], 's4'], ['Transport', ['Transport'], 's5'], ['Travel', ['Travel'], 's6'], ['Giving and lifestyle', ['Giving', 'Lifestyle'], 's7']];
+  const groupSum = (r, g) => r.sections.filter((s) => g[1].indexOf(s.name) >= 0).reduce((t, s) => t + s.monthly, 0);
+  const VERDICT = { comfortable: ['Comfortable', 'good'], tight: ['Below target', 'warn'], short: ['Overspends', 'bad'], notallowed: ['Not permitted', 'bad'], noincome: ['Enter take-home pay', ''] };
+
+  // ---- inputs (data-x="kind:key"; kinds: i = item, p = scenario parameter, s = setting) ----------------------
+  function fld(kind, key, label, value, o) {
+    o = o || {}; const id = kind + ':' + key, step = o.step || 1;
+    let h = '<label class="fld' + (o.wide ? ' wide' : '') + '"><span class="fld-l">' + esc(label) + (o.tip ? ' <i class="tip" tabindex="0" data-tip="' + esc(o.tip) + '">?</i>' : '') + '</span><span class="fld-c">' + (o.pre ? '<span class="u">' + esc(o.pre) + '</span>' : '') +
+      '<input type="number" inputmode="decimal" data-x="' + id + '" value="' + esc(value) + '" step="' + step + '" min="' + (o.min || 0) + '"' + (o.max !== undefined ? ' max="' + o.max + '"' : '') + '>' + (o.post ? '<span class="u">' + esc(o.post) + '</span>' : '') + '</span>';
+    if (o.slider) h += '<input type="range" tabindex="-1" aria-label="' + esc(label) + ' slider" data-x="' + id + '" min="' + o.slider[0] + '" max="' + Math.max(o.slider[1], Math.ceil(num(value) * 1.25 / step) * step) + '" step="' + step + '" value="' + esc(value) + '">';
+    return h + '</label>';
+  }
+  function sel(kind, key, label, value, opts, wide) { return '<label class="fld' + (wide ? ' wide' : '') + '"><span class="fld-l">' + esc(label) + '</span><select data-x="' + kind + ':' + key + '">' + opts.map((o) => '<option value="' + esc(o[0]) + '"' + (String(value) === String(o[0]) ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select></label>'; }
+  function setValue(id, raw) {
+    const p = P(), sc = cur(), kind = id.slice(0, 1), key = id.slice(2);
+    if (kind === 'i' && key in sc.items) sc.items[key] = raw;
+    else if (kind === 'p') { sc[key] = key === 'firstHome' ? raw === 'yes' : raw; if (key === 'country') sc.region = raw === 'AU' ? 'VIC' : 'AB'; }
+    else if (kind === 's') p.settings[key] = raw;
+    else if (kind === 'h' && p.history) p.history.currency = raw === 'AU' ? 'AU' : 'CA';
+    else return;
+    const clean = E.sanitizePlan(p); clean.sample = false; X.plan = clean; saveSoon();
+  }
+  document.addEventListener('input', (ev) => {
+    const t = ev.target, id = t && t.getAttribute && t.getAttribute('data-x'); if (!id) return;
+    if (t.tagName === 'SELECT') { setValue(id, t.value); app.render(true); return; }
+    setValue(id, num(t.value, 0));
+    document.querySelectorAll('[data-x="' + id + '"]').forEach((o) => { if (o !== t) o.value = t.value; });
+    app.renderSoon();
+  });
+  document.addEventListener('input', (ev) => {
+    if (!ev.target || ev.target.id !== 'xpFind') return;
+    const q = ev.target.value.trim().toLowerCase();
+    document.querySelectorAll('#xrTable tbody tr').forEach((tr) => { tr.style.display = !q || tr.textContent.toLowerCase().indexOf(q) >= 0 ? '' : 'none'; });
+  });
+
+  // ---- scenario bar ------------------------------------------------------------------------------------------
+  function scenarioBar() {
+    const p = P();
+    return '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px"><div class="seg" role="group" aria-label="Scenario">' + p.scenarios.map((s) => '<button class="' + (s.id === cur().id ? 'on' : '') + '" data-act="xpSel" data-id="' + esc(s.id) + '">' + esc(s.name) + '</button>').join('') +
+      '</div><button class="btn sm ghost" data-act="xpRename">Rename</button><button class="btn sm ghost" data-act="xpDup">Duplicate</button><button class="btn sm ghost" data-act="xpDelete">Delete</button></div>';
+  }
+  const sampleNote = () => { const p = P(); return p.history ? '' : ui.note('<b>Illustrative figures.</b> These amounts belong to an example household. Import your own spending history (CSV) or plan file — it stays in this browser and in your own Google Sheet, never in the app\'s code. <button class="btn sm" data-act="xpImport">Import…</button>', 'warn'); };
+  const fileInput = '<input type="file" id="xpFile" accept=".csv,.json,text/csv,application/json" hidden>';
+
+  // ================================================================== Page 1: Yearly Expenses
+  app.register({
+    id: 'expenses', group: 'Budget', title: 'Yearly Expenses',
+    layout(x) {
+      const p = P(), sc = cur(), tab = x.tab('plan'), sym = F.symbol(sc.country), buy = sc.tenure === 'buy';
+      let h = ui.head('Yearly expenses', 'What a year of family life would cost in ' + sc.year + ' in each place you are considering, built from your own spending and adjustable line by line.', '<button class="btn" data-act="xpImport">Import spending or plan…</button><button class="btn" data-nav="expenseref">Scenario sheet</button>' + fileInput) +
+        scenarioBar() + ui.tabs('expenses', [['plan', 'Budget'], ['house', 'How much house?'], ['compare', 'Compare places'], ['history', 'My spending history']], tab);
+      const regionOpts = R.regionList(sc.country).map((r) => [r.code, r.name]);
+      const basics = '<div class="fgrid">' + sel('p', 'country', 'Country', sc.country, [['CA', 'Canada (CAD)'], ['AU', 'Australia (AUD)']]) + sel('p', 'region', sc.country === 'AU' ? 'State' : 'Province', sc.region, regionOpts) + sel('p', 'tenure', 'Housing', sc.tenure, [['rent', 'Rent'], ['buy', 'Buy with a mortgage']]) + fld('p', 'year', 'Plan year', sc.year, { min: 2020, max: 2100 }) +
+        fld('p', 'takeHomeMo', 'Household take-home pay / month', sc.takeHomeMo, { wide: true, pre: sym, step: 50, slider: [0, 25000], tip: 'After tax, for everyone who will be earning in that year. Australian pay excludes employer super.' }) + '</div>';
+      const loan = '<div class="fgrid">' + fld('p', 'homePrice', 'Home price', sc.homePrice, { wide: true, pre: sym, step: 5000, slider: [200000, 2000000] }) + fld('p', 'deposit', 'Deposit (down payment)', sc.deposit, { wide: true, pre: sym, step: 5000, slider: [0, 1500000] }) +
+        fld('p', 'ratePct', 'Mortgage rate', sc.ratePct, { post: '%', step: 0.05, max: 25 }) + fld('p', 'amortYears', 'Loan length', sc.amortYears, { post: 'yrs', min: 1, max: 40 }) +
+        fld('p', 'propTaxPct', sc.country === 'AU' ? 'Council rates, % of value' : 'Property tax, % of value', sc.propTaxPct, { post: '%', step: 0.01, max: 5 }) + fld('p', 'maintPct', 'Maintenance, % of value', sc.maintPct, { post: '%', step: 0.05, max: 10 }) +
+        fld('p', 'grossAnnual', 'Household gross income / year', sc.grossAnnual, { pre: sym, step: 1000, tip: 'Only used for the lender test.' }) + sel('p', 'firstHome', 'First-home buyer?', sc.firstHome ? 'yes' : 'no', [['yes', 'Yes'], ['no', 'No']]) + fld('p', 'closingOther', 'Legal and other closing costs', sc.closingOther, { wide: true, pre: sym, step: 100 }) + '</div>';
+      if (tab === 'plan') {
+        const secs = E.SECTIONS.map((name) => {
+          const ls = E.LINES.filter((l) => l.sec === name && (!l.only || l.only === sc.tenure));
+          return '<details class="more"' + (name === 'Housing' || name === 'Food' ? ' open' : '') + '><summary>' + esc(name) + ' <span class="muted" id="xs_' + name + '"></span></summary><div class="fgrid" style="margin-top:8px">' + ls.map((l) => fld('i', l.k, E.lineLabel(l, sc.country), sc.items[l.k], { wide: true, pre: sym, step: 5, slider: [0, l.max], tip: E.noteOf(p, l.k) })).join('') + '</div></details>';
+        }).join('');
+        h += '<div class="split"><div class="card sticky"><div class="card-h"><h2 class="card-t">' + esc(sc.name) + '</h2><button class="btn sm" data-act="xpDerive" title="Refill the history-based lines from your spending history">Rebuild from history</button></div>' + basics + (buy ? '<div class="fsec" style="margin-top:14px">Home and loan</div>' + loan : '') + '<div class="fsec" style="margin-top:14px">Monthly amounts in ' + esc(sc.year + ' ' + curName(sc.country)) + '</div>' + secs + '</div><div class="stack" id="xpOut"></div></div>';
+      } else if (tab === 'house') {
+        h += '<div class="split"><div class="card sticky"><div class="card-h"><h2 class="card-t">' + esc(sc.name) + '</h2></div>' + basics + '<div class="fsec" style="margin-top:14px">Home and loan</div>' + loan + '<div class="fsec" style="margin-top:14px">Your comfort line</div><div class="fgrid">' + fld('s', 'targetSavingsPct', 'Savings-rate target', p.settings.targetSavingsPct, { wide: true, post: '%', max: 90, slider: [0, 60], tip: 'The share of take-home pay you want left after every expense. A price is "comfortable" when it still leaves this much.' }) + '</div></div><div class="stack" id="xpOut"></div></div>';
+      } else if (tab === 'compare') {
+        h += '<div class="card"><div class="card-h"><h2 class="card-t">Comparison settings</h2><button class="btn sm" data-act="xpFx">Get today\'s exchange rate</button></div><div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end"><div><div class="fld-l" style="margin-bottom:4px">Show amounts in</div><div class="seg" role="group">' + [['CAD', 'CAD'], ['AUD', 'AUD'], ['local', 'Each in its own currency']].map((c) => '<button class="' + (p.settings.showCur === c[0] ? 'on' : '') + '" data-act="xpCur" data-cur="' + c[0] + '">' + c[1] + '</button>').join('') + '</div></div><div class="fgrid four" style="flex:1;min-width:280px">' +
+          fld('s', 'fxCadToAud', '1 CAD in AUD', p.settings.fxCadToAud, { step: 0.001, min: 0.2, max: 5 }) + fld('s', 'inflCA', 'Inflation, Canada', p.settings.inflCA, { post: '%', step: 0.1 }) + fld('s', 'inflAU', 'Inflation, Australia', p.settings.inflAU, { post: '%', step: 0.1 }) + fld('s', 'planYear', 'Default plan year', p.settings.planYear, { min: 2020, max: 2100 }) + '</div></div><p class="small muted" style="margin-top:8px" id="xpFxNote"></p></div><div class="stack" id="xpOut" style="margin-top:14px"></div>';
+      } else h += '<div class="stack" id="xpOut"></div>';
+      return h;
+    },
+    update(x) {
+      const p = P(), sc = cur(), tab = x.tab('plan'), c = sc.country, r = E.compute(sc), $ = (v, d) => mon(v, c, d), $c = (v) => cmp(v, c);
+      let h = sampleNote();
+      if (X.status && X.tone === 'bad') h += ui.note(esc(X.status), 'bad');
+      if (tab === 'plan') {
+        E.SECTIONS.forEach((name, i) => { const s = el('xs_' + name); if (s) s.textContent = '· ' + $(r.sections[i].monthly) + ' / mo'; });
+        if (!r.eligible) h += ui.note('<b>Not permitted:</b> ' + esc(r.reason) + '.', 'bad');
+        h += '<div class="grid g4">' + ui.kpi('Expenses a year', $(r.totalYr), $(r.totalMo) + ' a month', { accent: true }) + ui.kpi('Left over a month', $(r.surplusMo), r.takeHomeMo > 0 ? $(r.surplusYr) + ' a year' : 'Enter take-home pay', { tone: r.surplusMo < 0 ? 'bad' : 'good' }) +
+          ui.kpi('Savings rate', r.takeHomeMo > 0 ? F.pct(r.savingsRatePct, 0) : '—', 'Target ' + F.pct(p.settings.targetSavingsPct, 0) + ' of take-home pay', { meter: r.savingsRatePct, tone: r.takeHomeMo > 0 && r.savingsRatePct < 0 ? 'bad' : '' }) + ui.kpi('Housing share', r.takeHomeMo > 0 ? F.pct(r.housingPct, 0) : '—', $(r.housingMo) + ' a month of take-home pay') + '</div>';
+        if (r.buy) h += '<div class="grid g4">' + ui.kpi('Mortgage payment', $(r.payment) + ' / mo', 'Year 1: ' + $c(r.interestY1 / 12) + ' interest + ' + $c(r.principalY1 / 12) + ' principal') + ui.kpi('Loan', $(r.loan), F.pct(div(r.loan, r.price) * 100, 0) + ' of the price' + (r.purchase && r.purchase.insurance.premium > 0 ? ', incl. insurance ' + $c(r.purchase.insurance.premium) : '')) +
+          ui.kpi('Cash needed to buy', $(r.cashToBuy), 'Deposit ' + $c(r.deposit) + ' + costs ' + $c(r.closing)) + ui.kpi('If rates were ' + F.pct(r.stressRate, 2), $(r.stressSurplusMo) + ' left / mo', 'Payment would be ' + $(r.stressPayment), { tone: r.stressSurplusMo < 0 ? 'bad' : '' }) + '</div>';
+        h += '<div class="grid g2">' + ui.card('Where the money goes', box('xpSeg'), { sub: 'Share of monthly expenses' }) + ui.card('Take-home pay vs expenses', box('xpBars'), { sub: 'Per month' }) + '</div>';
+        h += ui.card('By category', ui.table([{ h: 'Category' }, { h: 'Per month', n: 1 }, { h: 'Per year', n: 1 }, { h: 'Share', n: 1 }], r.sections.filter((s) => s.monthly > 0).map((s) => [s.name, $(s.monthly), $(s.monthly * 12), F.pct(div(s.monthly, r.totalMo) * 100, 0)]).concat([{ cls: 'total', cells: ['Total', $(r.totalMo), $(r.totalYr), r.totalMo > 0 ? '100%' : '—'] }])), { tools: '<span style="display:inline-flex;gap:6px"><button class="btn sm" data-act="xpApply">Apply to WealthLens plan…</button><button class="btn sm" data-act="xpExportCsv">CSV</button></span>' });
+        let notes = '';
+        if (r.buy) notes += '<li>Of the ' + esc($(r.payment)) + ' mortgage payment, about ' + esc($(r.principalY1 / 12)) + ' a month repays the loan and becomes home equity. Money actually consumed is ' + esc($(r.spentMo)) + ' a month.</li><li>Property tax and maintenance scale with the home price, so they move when you change it.</li>';
+        notes += '<li>' + (c === 'AU' ? 'Australian take-home pay excludes employer superannuation, which is paid on top of salary. Canadian pay is after CPP/EI, and any RRSP saving comes out of it — so "left over" is not like-for-like between the two countries.' : 'Canadian take-home pay is after CPP and EI; retirement saving (RRSP/TFSA) has to come out of what is left over. In Australia employer super is paid on top of salary.') + '</li><li>History-based lines are your past spending raised by inflation to ' + sc.year + (c === (E.baselineOf(p).currency || 'CA') ? '' : ' and converted at the exchange rate — that is a currency conversion, not a local price survey') + '. Structural lines (insurance, energy, health cover, childcare) are starting estimates: replace them with real quotes.</li>';
+        h += ui.more('How to read this', '<ul class="list-plain">' + notes + '</ul>', true);
+        app.fill('xpOut', h);
+        C.segbar(el('xpSeg'), { items: GROUPS.map((g) => ({ label: g[0], value: groupSum(r, g), color: g[2] })).filter((i) => i.value > 0), fmt: $ });
+        C.hbars(el('xpBars'), { items: [{ label: 'Take-home pay', value: r.takeHomeMo, color: 's1' }, { label: 'Expenses', value: r.totalMo, color: 's2' }, { label: 'Left over', value: r.surplusMo, color: 's3' }], fmt: $ });
+      } else if (tab === 'house') {
+        const target = p.settings.targetSavingsPct, dep = pos(sc.deposit);
+        const base = [400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1500].map((k) => k * 1000).filter((v) => v > dep * 0.999);
+        const prices = Array.from(new Set(base.concat(sc.homePrice > 0 ? [Math.round(sc.homePrice)] : []))).sort((a, b) => a - b).slice(0, 12);
+        const rows = E.ladder(sc, prices, target), top = E.maxPrice(sc, target), even = E.maxPrice(sc, 0);
+        if (sc.tenure === 'rent') h += ui.note('This scenario rents. The table shows what buying would look like with the same family spending; switch "Housing" to "Buy" to use a price in the budget.');
+        h += '<div class="grid g3">' + ui.kpi('Highest price that keeps ' + F.pct(target, 0) + ' savings', top === null ? 'None' : $(top), top === null ? (r.takeHomeMo > 0 ? 'Even the smallest loan misses the target' : 'Enter take-home pay') : 'With a ' + $c(dep) + ' deposit, loan ' + $c(Math.max(0, top - dep)), { accent: true }) +
+          ui.kpi('Highest price before you overspend', even === null ? 'None' : $(even), 'Nothing left over at this price — a ceiling, not a goal', { tone: 'warn' }) + ui.kpi('Deposit', $(dep), F.pct(div(dep, sc.homePrice) * 100, 0) + ' of the ' + $c(sc.homePrice) + ' price in the budget') + '</div>';
+        h += ui.card('Same deposit, different prices', ui.table([{ h: 'Price' }, { h: 'Verdict' }, { h: 'Payment / mo', n: 1 }, { h: 'All expenses / yr', n: 1 }, { h: 'Left over / mo', n: 1 }, { h: 'Savings rate', n: 1 }, { h: '' }],
+          rows.map((q) => ({ cls: Math.round(q.price) === Math.round(sc.homePrice) ? 'hl' : '', cells: [{ html: '<b>' + esc($(q.price)) + '</b><span class="sub">loan ' + esc($c(q.loan)) + ' · cash to buy ' + esc($c(q.cashToBuy)) + '</span>' },
+            { html: '<span class="badge ' + VERDICT[q.verdict][1] + '">' + esc(VERDICT[q.verdict][0]) + '</span><span class="sub">' + esc(q.eligible ? (q.lenderPass === null ? 'Lender test: enter gross income' : 'Lender test: ' + (q.lenderPass ? 'within limits' : 'outside limits')) : q.reason) + '</span>' },
+            $(q.payment), $(q.totalYr), { html: esc($(q.surplusMo)) + '<span class="sub">at ' + esc(F.pct(r.stressRate, 1)) + ': ' + esc($(q.stressSurplusMo)) + '</span>' }, r.takeHomeMo > 0 ? F.pct(q.savingsRatePct, 0) : '—', { html: '<button class="btn sm" data-act="xpUsePrice" data-price="' + q.price + '">Use</button>' }] }))) + box('xpLadder'),
+          { sub: 'Deposit ' + $(dep) + ' · ' + F.pct(sc.ratePct, 2) + ' over ' + sc.amortYears + ' years · everything else as in the budget' });
+        // can the deposit be reached? uses the WealthLens profile, read-only
+        let depNote;
+        if (app.doc.sample) depNote = 'Enter your own figures in <a href="#profile" data-nav="profile">My Profile</a> to see whether this deposit is reachable by ' + sc.year + '.';
+        else {
+          const fin = app.calc('finances'), yrs = Math.max(0, sc.year - new Date().getFullYear()), g = (num(app.s.stockReturnPct) - pos(app.s.investFeePct)) / 100, f = Math.pow(1 + g, yrs);
+          const proj = fin.balance.investable * f + fin.surplusAnnual * (Math.abs(g) < 1e-9 ? yrs : (f - 1) / g), wc = app.s.country, inSc = E.convert(proj, wc, c === 'CA' ? 'CAD' : 'AUD', p.settings.fxCadToAud);
+          depNote = 'Your WealthLens profile has ' + esc(mon(fin.balance.investable, wc)) + ' in cash and investments today and saves ' + esc(mon(fin.surplusAnnual, wc)) + ' a year. Growing at ' + esc(F.pct(g * 100, 1)) + ' for ' + yrs + ' years that is about <b>' + esc($(inSc)) + '</b> by ' + sc.year + ' — ' + (inSc >= r.cashToBuy && r.cashToBuy > 0 ? 'enough for' : inSc >= dep ? 'enough for the deposit but compare with' : 'short of') + ' the ' + esc($(sc.tenure === 'buy' ? r.cashToBuy : dep)) + ' needed' + (sc.tenure === 'buy' ? ' (deposit plus buying costs)' : '') + '. This uses every investable dollar, including registered accounts and super, which may not be available for a deposit.';
+        }
+        h += ui.note('<b>Can you reach the deposit?</b> ' + depNote);
+        h += ui.more('How the verdict works', '<ul class="list-plain"><li><b>Comfortable</b>: after every expense you still keep at least your savings-rate target. <b>Below target</b>: you still have money left, but less than the target. <b>Overspends</b>: expenses exceed take-home pay.</li><li>The small figure under "Left over" repeats the sum at the lender stress rate (' + esc(F.pct(r.stressRate, 2)) + '), to show how much room there is if rates rise.</li><li>The lender test uses published ratios and your gross income; it is not an approval. Transfer tax and mortgage insurance come from the app\'s rule tables — check their status under Settings → Tax rules.</li><li>A bigger home also costs more to run: property tax and maintenance rise with the price here, insurance and energy do not unless you change them.</li></ul>');
+        app.fill('xpOut', h);
+        C.columns(el('xpLadder'), { labels: rows.map((q) => $c(q.price)), series: [{ name: 'Left over per month', color: 's1', values: rows.map((q) => q.surplusMo) }], fmt: $, axisFmt: $c, height: 220, xTitle: 'Price' });
+      } else if (tab === 'compare') {
+        const res = p.scenarios.map((s) => ({ s, r: E.compute(s), cc: showCountry(s) })), V = (q, v, compact) => (compact ? cmp : mon)(conv(v, q.s), q.cc);
+        const mixed = p.settings.showCur === 'local' && new Set(p.scenarios.map((s) => s.country)).size > 1;
+        const note = el('xpFxNote'); if (note) note.textContent = '1 CAD = ' + num(p.settings.fxCadToAud).toFixed(4) + ' AUD' + (p.settings.fxDate ? ' (' + p.settings.fxSource + ', ' + p.settings.fxDate + ')' : ' (your input)') + '. The exchange rate converts money; it does not say what things cost locally.';
+        const row = (label, f) => [label].concat(res.map(f));
+        const ranked = res.filter((q) => q.r.takeHomeMo > 0).slice().sort((a, b) => b.r.savingsRatePct - a.r.savingsRatePct);
+        if (ranked.length > 1) h += '<div class="verdict"><div><div class="verdict-k">Keeps the largest share of take-home pay</div><div class="verdict-v">' + esc(ranked[0].s.name) + '</div><div class="verdict-s">Savings rate ' + esc(F.pct(ranked[0].r.savingsRatePct, 0)) + ', ' + esc(V(ranked[0], ranked[0].r.surplusMo)) + ' left a month. Lowest: ' + esc(ranked[ranked.length - 1].s.name) + ' at ' + esc(F.pct(ranked[ranked.length - 1].r.savingsRatePct, 0)) + '.</div></div></div>';
+        h += ui.card('Side by side, per month', ui.table([{ h: '' }].concat(res.map((q) => ({ h: q.s.name + ' (' + q.s.year + ')', n: 1 }))), GROUPS.map((g) => row(g[0], (q) => V(q, groupSum(q.r, g)))).concat([
+          { cls: 'total', cells: row('Total a month', (q) => V(q, q.r.totalMo)) }, { cls: 'total', cells: row('Total a year', (q) => V(q, q.r.totalYr)) }, row('Take-home pay a month', (q) => V(q, q.r.takeHomeMo)), { cls: 'hl', cells: row('Left over a month', (q) => V(q, q.r.surplusMo)) },
+          row('Savings rate', (q) => (q.r.takeHomeMo > 0 ? F.pct(q.r.savingsRatePct, 0) : '—')), row('Housing share of take-home', (q) => (q.r.takeHomeMo > 0 ? F.pct(q.r.housingPct, 0) : '—')), row('Mortgage payment', (q) => (q.r.buy ? V(q, q.r.payment) : '—')), row('…of which builds equity (year 1)', (q) => (q.r.buy ? V(q, q.r.principalY1 / 12) : '—')), row('Cash needed to buy', (q) => (q.r.buy ? V(q, q.r.cashToBuy) : '—'))])),
+          { sub: mixed ? 'Each scenario in its own currency' : 'All amounts in ' + (p.settings.showCur === 'local' ? curName(res[0].s.country) : p.settings.showCur), tools: '<button class="btn sm" data-act="xpExportCsv">CSV</button>' });
+        h += mixed ? ui.note('The chart is hidden because the scenarios are in different currencies. Choose CAD or AUD above to compare them on one scale.') : ui.card('Monthly expenses by category', box('xpCmp'));
+        h += ui.note('<b>Renting vs buying here is a cash-flow view.</b> A buyer\'s payment includes principal that is saved as equity, and a renter keeps the deposit invested — neither shows up as an "expense". For which choice builds more wealth, use <a href="#rentbuy" data-nav="rentbuy">Rent vs Buy vs Cash</a> ("Apply to WealthLens plan" on the Budget tab carries a scenario over).');
+        app.fill('xpOut', h);
+        if (!mixed) C.columns(el('xpCmp'), { labels: res.map((q) => q.s.name), stacked: true, series: GROUPS.map((g) => ({ name: g[0], color: g[2], values: res.map((q) => conv(groupSum(q.r, g), q.s)) })), fmt: (v) => mon(v, res[0].cc), axisFmt: (v) => cmp(v, res[0].cc), height: 300 });
+      } else {
+        const hist = p.history, b = E.baselineOf(p);
+        if (!hist) { app.fill('xpOut', h + ui.card('No spending history yet', '<p class="muted">Import a CSV with the columns <b>Year, Category, Jan … Dec, Total</b> (one row per category per year). The planner projects each budget line from it. Until then the scenarios use an example household.</p><p style="margin-top:12px"><button class="btn primary" data-act="xpImport">Import spending history (CSV)…</button></p>')); return; }
+        const hc = hist.currency === 'AU' ? 'AU' : 'CA', cats = E.CANON.filter((k) => hist.years.some((y) => y.cats[k[0]] > 0));
+        h += '<div class="grid g4">' + hist.years.slice(-3).map((y) => ui.kpi(String(y.year), mon(y.total, hc), mon(y.total / 12, hc) + ' a month')).join('') + ui.kpi('Baseline used', mon(Object.keys(b.cats).reduce((t, k) => t + b.cats[k], 0), hc), b.basis === 'latest' ? 'Most recent year (' + b.year + ')' : 'Average of ' + b.count + ' years', { accent: true }) + '</div>';
+        h += ui.card('Spending by category', ui.table([{ h: 'Category' }].concat(hist.years.map((y) => ({ h: String(y.year), n: 1 }))).concat([{ h: 'Baseline / yr', n: 1 }, { h: 'Baseline / mo', n: 1 }, { h: 'Feeds these budget lines' }]),
+          cats.map((k) => [k[2]].concat(hist.years.map((y) => mon(y.cats[k[0]] || 0, hc))).concat([mon(b.cats[k[0]] || 0, hc), mon((b.cats[k[0]] || 0) / 12, hc), E.LINES.filter((l) => l.from && l.from[0] === k[0]).map((l) => E.lineLabel(l, hc) + (l.from[1] < 1 ? ' (' + Math.round(l.from[1] * 100) + '%)' : '')).join(', ') || (k[0] === 'housing' ? 'Not projected — rent and home costs are set per scenario' : '—')]))
+            .concat([{ cls: 'total', cells: ['Total'].concat(hist.years.map((y) => mon(y.total, hc))).concat([mon(Object.keys(b.cats).reduce((t, k) => t + b.cats[k], 0), hc), '', '']) }])),
+          { sub: (hist.file ? hist.file + ' · ' : '') + 'imported ' + (hist.importedAt ? hist.importedAt.slice(0, 10) : ''), tools: '<button class="btn sm" data-act="xpImport">Replace…</button>' });
+        h += ui.card('How the history is used', '<div class="fgrid">' + sel('s', 'basis', 'Baseline', p.settings.basis, [['average', 'Average of all imported years'], ['latest', 'Most recent year only']]) + sel('h', 'currency', 'History is in', hc, [['CA', 'Canadian dollars'], ['AU', 'Australian dollars']]) + '</div><p class="small muted" style="margin-top:10px">Each history-based line = baseline ÷ 12 × inflation to the plan year (× the exchange rate for a scenario in the other currency). One-off years distort a single-year baseline — travel is the usual culprit — so the average is the default. Changing these does not alter your scenarios until you rebuild them.</p><p style="margin-top:10px"><button class="btn" data-act="xpDeriveAll">Rebuild history-based lines in every scenario…</button></p>');
+        app.fill('xpOut', h);
+      }
+    }
+  });
+
+  // ================================================================== Page 2: Expense Scenarios (reference + sheet)
+  function refRows(res) {
+    const keys = [];
+    E.SECTIONS.forEach((sec) => { const seen = {}; res.forEach((q) => q.r.lines.forEach((l) => { if (l.sec === sec && !seen[l.k]) { seen[l.k] = 1; keys.push({ k: l.k, sec, label: l.label, computed: l.computed, note: l.computed ? l.note : E.noteOf(P(), l.k) }); } })); });
+    keys.sort((a, b) => E.SECTIONS.indexOf(a.sec) - E.SECTIONS.indexOf(b.sec) || (b.computed ? 1 : 0) - (a.computed ? 1 : 0));
+    return keys;
+  }
+  app.register({
+    id: 'expenseref', group: 'Budget', title: 'Expense Scenarios', nav: 'Expense Scenarios',
+    layout() {
+      const c = app.doc.sync, connected = !!(c.url && c.token);
+      return ui.head('Expense scenarios', 'Every scenario line by line, with the basis for each figure. Keep a copy in your Google Sheet, change it there, and pull it back.', '<button class="btn primary" data-act="xpPull">Pull from sheet</button><button class="btn" data-act="xpPush">Push to sheet</button>' + fileInput) +
+        '<div class="stack">' + box('xrTop') + '<div class="grid g2">' +
+        ui.card('Google Sheet link', box('xrSync') + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' + (connected ? '' : '<button class="btn primary" data-nav="settings" data-nav-tab="sync">Connect your sheet</button>') + '<button class="btn" data-act="xpUndo">Undo last pull / import</button><button class="btn ghost" data-nav="settings" data-nav-tab="sync">Sync settings</button></div>', { sub: 'Uses the same script and token as WealthLens sync · tab "' + TAB + '"' }) +
+        ui.card('Changing figures in the sheet', '<ol class="list-plain"><li><b>Push</b> once. The tab "' + TAB + '" appears: one row per figure, one column per scenario.</li><li>Edit the numbers there — by hand, with formulas, or by asking the Sheets assistant (for example: "raise every grocery figure by 8%").</li><li><b>Pull</b>. The app shows how many figures differ and asks before replacing anything; an undo copy is kept.</li></ol><p class="small muted" style="margin-top:8px">Keep the "Key" column as it is. Rows whose key starts with "calc." are totals written by the app; edits to them are ignored. To add a scenario, add a column before "Notes". Requires the current Code.gs — redeploy it if Pull reports an unknown action.</p>') + '</div>' +
+        '<div class="card"><div class="card-h"><div><h2 class="card-t">All figures</h2><div class="card-s" id="xrSub"></div></div><span style="display:inline-flex;gap:6px;flex-wrap:wrap"><button class="btn sm" data-act="xpExportCsv">CSV</button><button class="btn sm" data-act="xpExportJson">Plan file</button><button class="btn sm" data-act="xpImport">Import…</button><button class="btn sm ghost" data-act="xpReset">Reset to example</button></span></div>' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px"><span class="fld-c" style="max-width:240px"><input type="search" id="xpFind" placeholder="Search items" aria-label="Search items"></span><div class="seg" role="group">' + [['mo', 'Per month'], ['yr', 'Per year']].map((q) => '<button class="' + (X.period === q[0] ? 'on' : '') + '" data-act="xpPeriod" data-period="' + q[0] + '">' + q[1] + '</button>').join('') + '</div>' +
+        '<div style="display:flex;gap:4px;flex-wrap:wrap">' + [''].concat(E.SECTIONS).map((s) => '<button class="btn sm' + (X.filter === s ? ' primary' : ' ghost') + '" data-act="xpFilter" data-sec="' + esc(s) + '">' + esc(s || 'All') + '</button>').join('') + '</div></div><div id="xrTable"></div></div>' +
+        ui.card('By category', box('xrChart'), { sub: 'Monthly, converted to one currency' }) + '</div>';
+    },
+    update() {
+      const p = P(), res = p.scenarios.map((s) => ({ s, r: E.compute(s) })), k = X.period === 'yr' ? 12 : 1, c = app.doc.sync;
+      app.fill('xrTop', sampleNote() + '<div class="grid g4" style="margin-top:' + (p.history ? 0 : 14) + 'px">' + res.slice(0, 8).map((q) => ui.kpi(q.s.name, mon(q.r.totalYr, q.s.country) + ' / yr', mon(q.r.totalMo, q.s.country) + ' a month · ' + (q.r.takeHomeMo > 0 ? mon(q.r.surplusMo, q.s.country) + ' left' : 'no income entered'), { tone: q.r.takeHomeMo > 0 && q.r.surplusMo < 0 ? 'bad' : '' })).join('') + '</div>');
+      const dirty = X.meta.lastSig ? X.meta.lastSig !== sig(p) : null;
+      app.fill('xrSync', '<dl class="kv"><dt>Status</dt><dd>' + (X.status ? '<span class="badge ' + esc(X.tone) + '">' + esc(X.status) + '</span>' : '<span class="muted">' + (c.url && c.token ? 'Ready' : 'Not connected') + '</span>') + '</dd><dt>Last synced from this device</dt><dd>' + esc(X.meta.lastSyncAt ? new Date(X.meta.lastSyncAt).toLocaleString() : 'never') + '</dd><dt>Changes here since then</dt><dd>' + (dirty === null ? '—' : dirty ? 'Yes' : 'No') + '</dd><dt>Spending history</dt><dd>' + (p.history ? p.history.years.map((y) => y.year).join(', ') : 'Example household') + '</dd></dl>');
+      const keys = refRows(res).filter((q) => !X.filter || q.sec === X.filter);
+      const val = (q, key) => { const l = q.r.lines.find((z) => z.k === key); return l ? mon(l.monthly * k, q.s.country) : '—'; };
+      const rows = keys.map((q) => [q.sec, { html: esc(q.label) + (q.computed ? ' <span class="badge info">calculated</span>' : '') }].concat(res.map((z) => val(z, q.k))).concat([{ html: '<span class="small muted">' + esc(q.note) + '</span>' }]));
+      if (!X.filter) rows.push({ cls: 'total', cells: ['', 'Subtotal excluding mortgage'].concat(res.map((q) => mon(q.r.totalExMortgageMo * k, q.s.country))).concat(['']) }, { cls: 'total', cells: ['', 'Total including mortgage'].concat(res.map((q) => mon(q.r.totalMo * k, q.s.country))).concat(['']) },
+        ['', 'Household take-home pay'].concat(res.map((q) => mon(q.r.takeHomeMo * k, q.s.country))).concat(['']), { cls: 'hl', cells: ['', 'Left over'].concat(res.map((q) => mon(q.r.surplusMo * k, q.s.country))).concat(['']) });
+      app.fill('xrTable', ui.table([{ h: 'Category' }, { h: 'Item' }].concat(res.map((q) => ({ h: q.s.name + ' · ' + curName(q.s.country), n: 1 }))).concat([{ h: 'Basis' }]), rows));
+      const sub = el('xrSub'); if (sub) sub.textContent = (X.period === 'yr' ? 'Per year' : 'Per month') + ', each scenario in its own currency for its plan year';
+      const cc = p.settings.showCur === 'AUD' ? 'AU' : 'CA', cv = (v, s) => E.convert(v, s.country, cc === 'AU' ? 'AUD' : 'CAD', p.settings.fxCadToAud);
+      C.columns(el('xrChart'), { labels: GROUPS.map((g) => g[0]), series: res.slice(0, 8).map((q, i) => ({ name: q.s.name, color: 's' + (i + 1), values: GROUPS.map((g) => cv(groupSum(q.r, g), q.s)) })), fmt: (v) => mon(v, cc), axisFmt: (v) => cmp(v, cc), height: 280 });
+      const cap = el('xrChart'); if (cap) cap.insertAdjacentHTML('beforeend', '<p class="small muted" style="margin-top:6px">In ' + curName(cc) + ' at 1 CAD = ' + num(p.settings.fxCadToAud).toFixed(4) + ' AUD.</p>');
+    }
+  });
+
+  // ================================================================== actions
+  const A = app.actions, confirm = (title, body, label, fn, kind) => app.modal({ title, body: '<p class="muted">' + body + '</p>', actions: [{ label: 'Cancel' }, { label, kind: kind || 'primary', fn }] });
+  A.xpSel = (t) => { P().selected = t.getAttribute('data-id'); saveSoon(); app.render(true); };
+  A.xpCur = (t) => { setValue('s:showCur', t.getAttribute('data-cur')); app.render(true); };
+  A.xpPeriod = (t) => { X.period = t.getAttribute('data-period') === 'yr' ? 'yr' : 'mo'; app.render(true); };
+  A.xpFilter = (t) => { X.filter = t.getAttribute('data-sec') || ''; app.render(true); };
+  A.xpUsePrice = (t) => { const sc = cur(); sc.homePrice = num(t.getAttribute('data-price')); sc.tenure = 'buy'; setValue('p:homePrice', sc.homePrice); app.render(true); app.toast('Budget now uses a ' + cmp(sc.homePrice, sc.country) + ' home'); };
+  A.xpRename = () => { const sc = cur(); app.modal({ title: 'Rename scenario', body: '<label class="fld wide"><span class="fld-l">Name</span><span class="fld-c"><input type="text" id="xpName" maxlength="60" value="' + esc(sc.name) + '"></span></label>', actions: [{ label: 'Cancel' }, { label: 'Rename', kind: 'primary', fn: (bg) => { const v = (bg.querySelector('#xpName').value || '').trim(); if (!v) return; sc.name = v; setValue('p:name', v); app.render(true); } }] }); };
+  A.xpDup = () => { const p = P(); if (p.scenarios.length >= 8) { app.toast('Eight scenarios is the limit — delete one first.'); return; } const copy = JSON.parse(JSON.stringify(cur())); copy.id = 'c' + Date.now().toString(36); copy.name = (copy.name + ' (copy)').slice(0, 60); p.scenarios.push(copy); p.selected = copy.id; X.plan = E.sanitizePlan(p); X.plan.sample = false; saveNow(); app.render(true); };
+  A.xpDelete = () => { const p = P(), sc = cur(); if (p.scenarios.length <= 1) { app.toast('Keep at least one scenario.'); return; } confirm('Delete "' + esc(sc.name) + '"?', 'An undo copy is kept (Expense Scenarios → Undo).', 'Delete', () => { const next = JSON.parse(JSON.stringify(p)); next.scenarios = next.scenarios.filter((s) => s.id !== sc.id); next.selected = next.scenarios[0].id; replacePlan(next, 'delete'); }, 'danger'); };
+  A.xpDerive = () => { const p = P(), sc = cur(), n = E.LINES.filter((l) => l.from).length; confirm('Rebuild "' + esc(sc.name) + '" from ' + (p.history ? 'your spending history' : 'the example household') + '?', 'Replaces the ' + n + ' history-based lines (food, travel, giving, transport and so on) with the baseline projected to ' + sc.year + '. Housing, insurance, energy, childcare and health cover are not touched. An undo copy is kept.', 'Rebuild', () => { const next = JSON.parse(JSON.stringify(p)); Object.assign(next.scenarios.find((s) => s.id === sc.id).items, E.derive(sc, p)); replacePlan(next, 'rebuild'); app.toast('Scenario rebuilt from history'); }); };
+  A.xpDeriveAll = () => confirm('Rebuild every scenario from your spending history?', 'Replaces the history-based lines in all ' + P().scenarios.length + ' scenarios. Lines you tuned by hand in those categories are overwritten; an undo copy is kept.', 'Rebuild all', () => { const p = P(), next = JSON.parse(JSON.stringify(p)); next.scenarios.forEach((s) => Object.assign(s.items, E.derive(s, p))); replacePlan(next, 'rebuild'); app.toast('All scenarios rebuilt'); }, 'danger');
+  A.xpReset = () => confirm('Replace the expense plan with the built-in example?', 'Your scenarios and imported history on this device are replaced. An undo copy is kept; your Google Sheet is not touched.', 'Reset', () => { keepUndo('reset'); X.plan = E.defaultPlan(); saveNow(); app.render(true); }, 'danger');
+  A.xpUndo = () => { const t = WL.storage.get(UNDO); if (!t) { app.toast('Nothing to undo.'); return; } confirm('Undo the last pull, import, rebuild or reset?', 'Brings back the expense plan as it was just before.', 'Undo', () => { try { const u = JSON.parse(t), now = X.plan; X.plan = E.sanitizePlan(u.plan); X.plan.sample = !!u.plan.sample; WL.storage.set(UNDO, JSON.stringify({ at: new Date().toISOString(), why: 'undo', plan: now })); saveNow(); app.render(true); app.toast('Previous plan restored'); } catch (e) { app.toast('The undo copy could not be read.'); } }); };
+
+  function tableCsv() {
+    const p = P(), res = p.scenarios.map((s) => ({ s, r: E.compute(s) })), rows = [['Category', 'Item'].concat(res.map((q) => q.s.name + ' (' + curName(q.s.country) + '/mo)')).concat(['Basis'])];
+    refRows(res).forEach((q) => rows.push([q.sec, q.label].concat(res.map((z) => { const l = z.r.lines.find((y) => y.k === q.k); return l ? l.monthly : ''; })).concat([q.note])));
+    [['Total / month', (r) => r.totalMo], ['Total / year', (r) => r.totalYr], ['Take-home / month', (r) => r.takeHomeMo], ['Left over / month', (r) => r.surplusMo]].forEach((d) => rows.push(['', d[0]].concat(res.map((z) => d[1](z.r))).concat([''])));
+    return ui.csv(rows);
+  }
+  A.xpExportCsv = () => { ui.download('wealthlens_expense_scenarios.csv', tableCsv(), 'text/csv'); app.toast('Exported — it contains your figures, keep it private'); };
+  A.xpExportJson = () => { ui.download('wealthlens_expense_plan_backup.json', JSON.stringify({ app: 'WealthLens', kind: 'expense-plan', exportedAt: new Date().toISOString(), plan: P() }, null, 2), 'application/json'); app.toast('Plan file downloaded — keep it private'); };
+
+  // ---- import: spending-history CSV or a plan file -------------------------------------------------------------
+  function importText(text, name) {
+    const fail = (msg) => app.modal({ title: 'That file could not be imported', body: '<p>' + esc(msg) + ' Nothing was changed.</p>', actions: [{ label: 'Close', kind: 'primary' }] });
+    if (/^\s*\{/.test(text)) {
+      let raw; try { raw = JSON.parse(text); } catch (e) { return fail('It is not valid JSON (' + e.message + ').'); }
+      const plan = raw && raw.kind === 'expense-plan' ? raw.plan : null;
+      if (!plan || !Array.isArray(plan.scenarios) || !plan.scenarios.length) return fail(raw && raw.state ? 'This is a WealthLens backup — restore it under Settings & Data.' : 'It is not a WealthLens expense plan file.');
+      const inc = E.sanitizePlan(plan);
+      return confirm('Replace the expense plan with "' + esc(name) + '"?', inc.scenarios.length + ' scenarios: ' + esc(inc.scenarios.map((s) => s.name).join(', ')) + '. ' + (inc.history ? 'Spending history for ' + inc.history.years.map((y) => y.year).join(', ') + '. ' : '') + 'Your current plan is kept as an undo copy.', 'Replace', () => { replacePlan(inc, 'import'); app.toast('Expense plan imported'); }, 'danger');
+    }
+    const h = E.parseHistoryCsv(text);
+    if (!h.years.length) return fail(h.errors[0] || 'No spending rows were found.');
+    const apply = (rebuild) => { const p = P(), next = JSON.parse(JSON.stringify(p)); next.history = { years: h.years, currency: p.history ? p.history.currency : 'CA', file: name, importedAt: new Date().toISOString() }; if (rebuild) { const tmp = E.sanitizePlan(next); next.scenarios.forEach((s) => Object.assign(s.items, E.derive(s, tmp))); } replacePlan(next, 'import'); app.toast(rebuild ? 'History imported and scenarios rebuilt' : 'History imported'); };
+    app.modal({ title: 'Import spending history', body: '<dl class="kv"><dt>File</dt><dd>' + esc(name) + '</dd>' + h.years.map((y) => '<dt>' + y.year + '</dt><dd>' + esc(F.number(y.total, 0)) + ' in ' + y.rows.length + ' categories</dd>').join('') + '</dl>' + (h.errors.length ? '<p class="small muted" style="margin-top:8px">' + esc(h.errors.join(' ')) + '</p>' : '') + '<p class="small muted" style="margin-top:10px">Rebuilding refills the history-based lines of every scenario from this data (housing, insurance, energy, childcare and health cover are left alone). The current plan is kept as an undo copy. The file is read in your browser and is not uploaded anywhere.</p>',
+      actions: [{ label: 'Cancel' }, { label: 'Import only', fn: () => apply(false) }, { label: 'Import and rebuild scenarios', kind: 'primary', fn: () => apply(true) }] });
+  }
+  WL.expenseImport = importText;
+  A.xpImport = () => { const f = el('xpFile'); if (f) f.click(); };
+  document.addEventListener('change', (e) => {
+    if (!e.target || e.target.id !== 'xpFile') return;
+    const f = e.target.files && e.target.files[0]; e.target.value = ''; if (!f) return;
+    if (f.size > 2 * 1024 * 1024) { app.toast('That file is too large.'); return; }
+    const rd = new FileReader(); rd.onload = () => importText(String(rd.result), f.name); rd.onerror = () => app.toast('The file could not be read.'); rd.readAsText(f);
+  });
+
+  // ---- carry a scenario into the WealthLens inputs (explicit, confirmed) ---------------------------------------
+  A.xpApply = () => {
+    const sc = cur(), r = E.compute(sc), util = r.sections[1].monthly, it = sc.items;
+    const patch = { country: sc.country, region: sc.region, monthlyLiving: Math.round(Math.max(0, r.totalMo - r.housingMo - util - pos(it.carPayment))), otherMonthlyDebt: Math.round(pos(it.carPayment)) };
+    if (r.buy) Object.assign(patch, { homePrice: Math.round(r.price), downPaymentPct: Math.round(div(r.deposit, r.price) * 1000) / 10, mortgageRate: sc.ratePct, renewalRatePct: sc.ratePct, amortYears: sc.amortYears, annualPropTax: Math.round(r.propTaxMo * 12), annualInsurance: Math.round(pos(it.homeIns) * 12), maintPct: sc.maintPct, monthlyStrata: Math.round(pos(it.strata)), utilElectricity: Math.round(pos(it.energy)), utilGas: 0, utilWater: Math.round(pos(it.water)), utilWaste: 0, utilSewer: 0, utilInternet: Math.round(pos(it.internet)), isFthb: sc.firstHome ? 'true' : 'false' });
+    else Object.assign(patch, { monthlyRent: Math.round(pos(it.rent)), renterInsuranceAnnual: Math.round(pos(it.homeIns) * 12), renterUtilitiesMo: Math.round(util) });
+    const next = m.sanitize(Object.assign({}, app.s, patch)), changed = WL.sync.core.diff(m, app.s, next, (k) => ui.label(k));
+    if (!changed.length) { app.toast('WealthLens already uses these figures.'); return; }
+    app.modal({ title: 'Apply "' + sc.name + '" to the WealthLens plan?', sticky: true, body: '<p class="muted">These WealthLens inputs change, which moves the rent-vs-buy, mortgage and retirement results. Income, savings and investments are not touched. Amounts are ' + sc.year + ' figures in ' + curName(sc.country) + '.</p><ul class="list-plain" style="margin-top:8px">' + changed.map((d) => '<li>' + esc(d.label) + ': ' + esc(String(d.from)) + ' → <b>' + esc(String(d.to)) + '</b></li>').join('') + '</ul><p class="small muted" style="margin-top:10px">To be able to go back, save your current inputs first under Scenario Analysis.</p>',
+      actions: [{ label: 'Cancel' }, { label: 'Apply ' + changed.length + ' changes', kind: 'primary', fn: () => { app.patch(patch); app.toast('Applied to the WealthLens plan'); } }] });
+  };
+
+  // ---- exchange rate (Bank of Canada, on request only) ----------------------------------------------------------
+  WL.expenseFx = (j) => { const o = (j && j.observations || []).filter((x) => x && x.FXAUDCAD && isFinite(Number(x.FXAUDCAD.v)) && Number(x.FXAUDCAD.v) > 0).pop(); if (!o) throw new Error('no rate in the reply'); return { fxCadToAud: Math.round(10000 / Number(o.FXAUDCAD.v)) / 10000, date: String(o.d).slice(0, 10) }; };
+  A.xpFx = async (t) => {
+    t.disabled = true;
+    try { const res = await root.fetch('https://www.bankofcanada.ca/valet/observations/FXAUDCAD/json?recent=1', { headers: { Accept: 'application/json' } }); if (!res.ok) throw new Error('HTTP ' + res.status); const fx = WL.expenseFx(await res.json()); const p = P(); p.settings.fxCadToAud = fx.fxCadToAud; p.settings.fxDate = fx.date; p.settings.fxSource = 'Bank of Canada daily rate'; saveNow(); app.render(true); app.toast('1 CAD = ' + fx.fxCadToAud.toFixed(4) + ' AUD (Bank of Canada, ' + fx.date + ')'); }
+    catch (e) { t.disabled = false; app.toast('The Bank of Canada could not be reached — the rate was not changed.'); }
+  };
+
+  // ---- Google Sheet -----------------------------------------------------------------------------------------------
+  const setStatus = (msg, tone) => { X.status = msg; X.tone = tone || ''; if (app.page === 'expenseref') app.render(false); };
+  const syncErr = (r) => (r.code === 'bad_request' ? 'Your deployed script does not know the expense tab yet. Paste the current Code.gs into Apps Script and deploy a new version (Settings → Google Sheets sync).' : r.code === 'unauthorized' ? 'The token was rejected. Check it under Settings → Google Sheets sync.' : r.code === 'busy' ? 'Another sync is in progress. Try again in a moment.' : r.error || 'The script reported an error.');
+  function ready() { const c = app.doc.sync; if (c.url && c.token) return c; app.go('settings', 'sync'); app.toast('Connect your Google Sheet first.'); return null; }
+  const fx = (u, o) => root.fetch(u, o);
+  const failed = (e) => { const msg = String(e && e.message || e); setStatus(msg, 'bad'); app.modal({ title: 'The sheet could not be reached', body: '<p>' + esc(msg) + '</p><p class="small muted">Nothing was changed.</p>', actions: [{ label: 'Close', kind: 'primary' }] }); };
+  async function remote(c) { const r = await WL.sync.core.call(fx, c.url, c.token, 'pull_expenses'); if (!r.ok) throw new Error(syncErr(r)); return r; }
+  const asPlan = (parsed) => Object.assign(JSON.parse(JSON.stringify(P())), { scenarios: parsed.scenarios, settings: parsed.settings, notes: parsed.notes });
+  function countDiff(a, b) { let n = 0; b.scenarios.forEach((s, i) => { const o = a.scenarios[i]; if (!o) { n += 1; return; } E.LINES.forEach((l) => { if (Math.abs(pos(o.items[l.k]) - pos(s.items[l.k])) > 0.005) n++; }); E.PARAMS.forEach((q) => { if (String(o[q[0]]) !== String(s[q[0]])) n++; }); if (o.name !== s.name) n++; }); return n + Math.max(0, a.scenarios.length - b.scenarios.length); }
+  WL.expenseSync = { sig, asPlan, countDiff };
+  A.xpPull = async () => {
+    const c = ready(); if (!c) return;
+    try {
+      setStatus('Pulling…', 'info');
+      const r = await remote(c);
+      if (r.empty || !r.rows.length) { setStatus('The sheet has no expense tab yet', ''); app.toast('Nothing to pull yet — push first.'); return; }
+      const parsed = E.fromSheetRows(r.rows, P());
+      if (!parsed.ok) throw new Error(parsed.error);
+      const next = asPlan(parsed), n = countDiff(P(), next);
+      const done = () => { X.meta = { lastSyncAt: new Date().toISOString(), lastSig: sig(P()) }; saveNow(); };
+      if (sig(next) === sig(P())) { done(); setStatus('Already matches the sheet', 'good'); app.toast('Already matches the sheet'); return; }
+      app.modal({ title: 'Replace the expense plan with the sheet\'s figures?', sticky: true, body: '<dl class="kv"><dt>Scenarios in the sheet</dt><dd>' + parsed.scenarios.length + ' (' + esc(parsed.scenarios.map((s) => s.name).join(', ')) + ')</dd><dt>Figures that differ</dt><dd>' + n + '</dd></dl>' + (parsed.warnings.length ? '<p class="small muted" style="margin-top:8px">' + esc(parsed.warnings.join(' ')) + '</p>' : '') + '<p class="small muted" style="margin-top:10px">Values outside sensible limits are clamped. Your current plan is kept as an undo copy. Spending history on this device is not changed.</p>',
+        actions: [{ label: 'Cancel', fn: () => setStatus('Pull cancelled — nothing changed', '') }, { label: 'Replace', kind: 'danger', fn: () => { replacePlan(next, 'pull'); done(); setStatus('Pulled from the sheet', 'good'); app.toast('Expense plan updated from the sheet'); } }] });
+    } catch (e) { failed(e); }
+  };
+  async function doPush(c) {
+    const p = P(), r = await WL.sync.core.call(fx, c.url, c.token, 'push_expenses', { rows: E.toSheetRows(p), history: p.history ? E.historyRows(p) : null });
+    if (!r.ok) throw new Error(syncErr(r));
+    X.meta = { lastSyncAt: new Date().toISOString(), lastSig: sig(p) }; saveNow(); setStatus('Pushed to the sheet', 'good'); app.toast('Expense scenarios written to the "' + TAB + '" tab');
+  }
+  A.xpPush = async () => {
+    const c = ready(); if (!c) return;
+    try {
+      setStatus('Checking the sheet…', 'info');
+      const r = await remote(c), p = P();
+      if (!r.empty && r.rows.length) {
+        const parsed = E.fromSheetRows(r.rows, p), rs = parsed.ok ? sig(asPlan(parsed)) : '';
+        if (parsed.ok && rs === sig(p)) { X.meta = { lastSyncAt: new Date().toISOString(), lastSig: rs }; saveNow(); setStatus('Already in sync', 'good'); app.toast('Already in sync — nothing to push'); return; }
+        if (!parsed.ok || rs !== X.meta.lastSig) {
+          setStatus('The sheet has changes that are not on this device', 'warn');
+          return app.modal({ title: 'The sheet was changed since this device last synced', sticky: true, body: '<p class="muted">' + (parsed.ok ? 'About ' + countDiff(p, asPlan(parsed)) + ' figures in the sheet differ from this device — for example edits you or the Sheets assistant made there.' : 'The tab exists but is not in the expected layout (' + esc(parsed.error) + ').') + ' Pushing overwrites the tab.</p>',
+            actions: [{ label: 'Cancel' }].concat(parsed.ok ? [{ label: 'Pull instead', fn: () => A.xpPull() }] : []).concat([{ label: 'Overwrite the sheet', kind: 'danger', fn: () => doPush(c).catch(failed) }]) });
+        }
+      }
+      await doPush(c);
+    } catch (e) { failed(e); }
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
 // ---- ui/pages-tools.js
 /* WealthLens UI — pages: Market Data & Cost Explorer, Assistant & Glossary, Settings & Data. */
 (function (root) {
@@ -3899,7 +4566,7 @@ body.printing #print-root { display: block; max-width: 760px; margin: 0 auto; pa
   app.actions.backupImport = () => el('impFile').click();
   app.actions.backupUndo = () => app.modal({ title: 'Undo the last restore or pull?', body: '<p class="muted">Brings back the data this device held just before the last import or pull.</p>', actions: [{ label: 'Cancel' }, { label: 'Undo', kind: 'primary', fn: () => app.toast(app.undoReplace() ? 'Previous data restored' : 'The undo copy could not be read') }] });
   app.actions.loadSample = () => { const go = () => { app.patch(m.presetState(m.PRESETS[app.s.country === 'AU' ? 'melbourne' : 'calgary'] ? (app.s.country === 'AU' ? 'melbourne' : 'calgary') : Object.keys(m.PRESETS)[0]), { sample: true }); app.toast('Sample data loaded'); }; if (app.doc.sample) go(); else app.modal({ title: 'Replace your inputs with sample data?', body: '<p class="muted">Every input is overwritten. Saved scenarios are kept.</p>', actions: [{ label: 'Cancel' }, { label: 'Load sample', kind: 'danger', fn: go }] }); };
-  app.actions.eraseAll = () => app.modal({ title: 'Erase everything stored by WealthLens in this browser?', body: '<p class="muted">Deletes your inputs, scenarios, history, rule overrides and sync settings from this device, then reloads with sample data. Your Google Sheet is not touched. Download a backup first if you may want this data again.</p>', actions: [{ label: 'Cancel', kind: 'primary' }, { label: 'Erase everything', kind: 'danger', fn: () => { try { ['wealthlens_v3', 'wealthlens_v3_undo', 'wealthlens_v3_unreadable'].forEach((k) => root.localStorage.removeItem(k)); } catch (e) { /* storage unavailable: nothing to erase */ } app._saveT = 0; app.persist = () => {}; root.location.reload(); } }] });
+  app.actions.eraseAll = () => app.modal({ title: 'Erase everything stored by WealthLens in this browser?', body: '<p class="muted">Deletes your inputs, scenarios, history, expense plan, rule overrides and sync settings from this device, then reloads with sample data. Your Google Sheet is not touched. Download a backup first if you may want this data again.</p>', actions: [{ label: 'Cancel', kind: 'primary' }, { label: 'Erase everything', kind: 'danger', fn: () => { try { ['wealthlens_v3', 'wealthlens_v3_undo', 'wealthlens_v3_unreadable', 'wealthlens_v3_expenses', 'wealthlens_v3_expenses_undo', 'wealthlens_v3_expenses_unreadable'].forEach((k) => root.localStorage.removeItem(k)); } catch (e) { /* storage unavailable: nothing to erase */ } app._saveT = 0; app.persist = () => {}; root.location.reload(); } }] });
   app.actions.copyCode = async () => { try { await root.navigator.clipboard.writeText(WL.CODE_GS); app.toast('Code.gs copied'); } catch (e) { const t = el('codeGs'); if (t) { const r = document.createRange(); r.selectNodeContents(t); const sel = root.getSelection(); sel.removeAllRanges(); sel.addRange(r); } app.toast('Copy was blocked — the code is selected, press Ctrl+C'); } };
   app.actions.downloadCode = () => ui.download('Code.gs', WL.CODE_GS, 'text/plain');
   app.actions.setTheme = (t) => { app.theme(t.getAttribute('data-theme')); app.render(true); };
@@ -4191,7 +4858,7 @@ body.printing #print-root { display: block; max-width: 760px; margin: 0 auto; pa
 (function (root) {
   'use strict';
   const WL = root.WL;
-  const TABS = { rentbuy: ['summary', 'deposits', 'ledger', 'method'], mortgage: ['calc', 'afford', 'tests'], costs: ['costs', 'solar'], optimise: ['extra', 'refi', 'fixvar', 'amort'], invest: ['plan', 'assets', 'backtest', 'indices'], scenarios: ['assume', 'stress', 'saved'], settings: ['data', 'sync', 'rules', 'about'] };
+  const TABS = { rentbuy: ['summary', 'deposits', 'ledger', 'method'], mortgage: ['calc', 'afford', 'tests'], costs: ['costs', 'solar'], optimise: ['extra', 'refi', 'fixvar', 'amort'], invest: ['plan', 'assets', 'backtest', 'indices'], scenarios: ['assume', 'stress', 'saved'], settings: ['data', 'sync', 'rules', 'about'], expenses: ['plan', 'house', 'compare', 'history'] };
   const BAD = /\bNaN\b|\bInfinity\b|\bundefined\b|\[object Object\]|\bnull\b/;
 
   WL.selftest = function () {
@@ -4200,6 +4867,7 @@ body.printing #print-root { display: block; max-width: 760px; margin: 0 auto; pa
     const check = (name, ok, detail) => { results.push({ name, ok: !!ok }); if (!ok) fails.push(name + (detail ? ' — ' + detail : '')); };
     let saved = null; try { saved = root.localStorage.getItem(KEY); } catch (e) { saved = null; }
     const savedUndo = (() => { try { return root.localStorage.getItem(KEY + '_undo'); } catch (e) { return null; } })();
+    const rd = (k) => { try { return root.localStorage.getItem(k); } catch (e) { return null; } }, savedXp = rd('wealthlens_v3_expenses'), savedXpUndo = rd('wealthlens_v3_expenses_undo');
     const original = JSON.parse(JSON.stringify(app.doc));
     const host = document.getElementById('page');
 
@@ -4269,13 +4937,28 @@ body.printing #print-root { display: block; max-width: 760px; margin: 0 auto; pa
       let threw = false; try { WL.marketParse.boc({ observations: [] }); } catch (e) { threw = true; } check('market: empty reply is an error, not a zero', threw);
       const abs = WL.marketParse.abs({ data: { dataSets: [{ series: { '0:0:0:0:0': { observations: { 0: [4.9] } } } }], structures: [{ dimensions: { observation: [{ values: [{ id: '2026-10' }] }] } }] } });
       check('market: ABS reply parsed', abs[0].value === 4.9 && abs[0].date === '2026-10');
-      check('nav: all 14 sections registered', app.pages.length === 14, String(app.pages.length));
+      check('nav: all 16 sections registered', app.pages.length === 16, String(app.pages.length));
+
+      // 11. expense planner: example, imported history, all-zero and hostile plans; its storage is separate from the main inputs
+      const E = WL.expenses, XP = WL.expensePlan, xpSweep = (tag) => ['plan', 'house', 'compare', 'history'].forEach((t) => { app.tabs.expenses = t; app.go('expenses'); scan(tag + ' expenses/' + t); }) || (app.go('expenseref'), scan(tag + ' expenseref'));
+      const hist = E.parseHistoryCsv('Year,Category,Jan,Feb,Total\n2025,Food,100,200,3600\n2025,"Rent, etc",0,0,18000\n2025,Total,0,0,21600\n2026,Food,,,4800\n2026,<b>Odd</b>,1,2,');
+      check('expenses: history CSV parsed (totals skipped, quoted commas, month fallback)', hist.years.length === 2 && hist.years[0].total === 21600 && hist.years[1].cats.food === 4800 && hist.years[1].cats.other === 3);
+      const xp1 = E.defaultPlan(); xp1.history = { years: hist.years, currency: 'CA', file: '<img src=x onerror=alert(2)>.csv' }; xp1.scenarios[0].name = '<img src=x onerror=alert(3)>'; XP.set(xp1); xpSweep('xp:history');
+      check('expenses: names from files and sheets are escaped', !host.querySelector('img[src="x"]'));
+      const xp0 = E.defaultPlan(); xp0.scenarios.forEach((s) => { Object.keys(s.items).forEach((k) => (s.items[k] = 0)); ['takeHomeMo', 'grossAnnual', 'homePrice', 'deposit', 'ratePct', 'propTaxPct', 'maintPct', 'closingOther'].forEach((k) => (s[k] = 0)); }); xp0.settings.targetSavingsPct = 0; XP.set(xp0); xpSweep('xp:zero');
+      const xpH = E.defaultPlan(); xpH.scenarios.forEach((s, i) => { Object.keys(s.items).forEach((k, j) => (s.items[k] = [-1e12, 1e15, 'abc', NaN, Infinity][(i + j) % 5])); s.homePrice = 1e15; s.deposit = i % 2 ? -5 : 1e15; s.ratePct = 'x'; s.amortYears = 0; s.takeHomeMo = i % 2 ? 1e15 : NaN; s.country = 'ZZ'; s.region = '<script>'; }); xpH.settings.fxCadToAud = 0; XP.set(xpH); xpSweep('xp:hostile');
+      const rt = E.fromSheetRows(E.toSheetRows(E.defaultPlan()), E.defaultPlan());
+      check('expenses: sheet layout round-trips', rt.ok && JSON.stringify(rt.scenarios) === JSON.stringify(E.defaultPlan().scenarios));
+      check('expenses: exchange-rate reply parsed; empty reply is an error', WL.expenseFx({ observations: [{ d: '2026-12-23', FXAUDCAD: { v: '0.9338' } }] }).fxCadToAud === 1.0709 && (() => { try { WL.expenseFx({ observations: [] }); return false; } catch (e) { return true; } })());
+      check('expenses: Reset to 0 and sample changes leave the expense plan alone', (() => { XP.set(E.defaultPlan()); const before = JSON.stringify(XP.get().scenarios); app.patch(m.zeroState(app.s)); return JSON.stringify(XP.get().scenarios) === before; })());
     } catch (e) { check('selftest harness completed', false, String(e && e.stack || e)); }
 
     // put the user's data back exactly as it was
     clearTimeout(app._saveT); app._saveT = 0;
     app.doc = original; WL.rules.setOverrides(original.rulesOverrides); app.invalidate(); app.tabs = {};
     try { if (saved === null) root.localStorage.removeItem(KEY); else root.localStorage.setItem(KEY, saved); if (savedUndo === null) root.localStorage.removeItem(KEY + '_undo'); else root.localStorage.setItem(KEY + '_undo', savedUndo); } catch (e) { /* storage unavailable */ }
+    try { if (savedXp === null) root.localStorage.removeItem('wealthlens_v3_expenses'); else root.localStorage.setItem('wealthlens_v3_expenses', savedXp); if (savedXpUndo === null) root.localStorage.removeItem('wealthlens_v3_expenses_undo'); else root.localStorage.setItem('wealthlens_v3_expenses_undo', savedXpUndo); } catch (e) { /* storage unavailable */ }
+    if (WL.expensePlan) WL.expensePlan.reload();
     app.syncTop(); app.go('dashboard');
 
     const summary = { pass: fails.length === 0, checks: results.length, failed: fails.length, failures: fails.slice(0, 60) };
