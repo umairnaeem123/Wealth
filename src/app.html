@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light" data-palette="classic" data-font="system">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="WealthLens — private, client-side wealth planning for Canada and Australia: rent vs buy, mortgages, investing and financial independence.">
+<meta name="robots" content="noindex">
+<title>WealthLens</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231f5fbf'/%3E%3Cpath d='M7 10l4 12 5-9 5 9 4-12' fill='none' stroke='white' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+/*__CSS__*/
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="backdrop" id="backdrop"></div>
+  <aside class="side" id="side" aria-label="Main navigation">
+    <div class="brand"><div class="brand-mark">W</div><div><span class="brand-name">WealthLens</span><span class="brand-ver">v__VERSION__ · Canada &amp; Australia</span></div></div>
+    <nav class="nav" id="nav"></nav>
+    <div class="side-foot" id="sideFoot"></div>
+  </aside>
+  <div class="main">
+    <header class="top">
+      <button class="btn ghost menu-btn" id="menuBtn" aria-label="Show or hide the menu" title="Show or hide the menu">☰</button>
+      <select id="topCountry" aria-label="Country"><option value="CA">Canada (CAD)</option><option value="AU">Australia (AUD)</option></select>
+      <select id="topRegion" aria-label="Province or state"></select>
+      <select id="topPreset" class="hide-sm" aria-label="Load sample data"></select>
+      <span class="spacer"></span>
+      <span class="save-state hide-sm" id="saveState"><i></i><span>Saved locally</span></span>
+      <button class="btn hide-sm" data-act="syncPush" title="Push your data to your private Google Sheet">Sync</button>
+      <button class="btn ghost hide-sm" data-act="resetZero" title="Set every numeric input to 0">Reset to 0</button>
+      <button class="btn ghost" data-nav="assistant" title="Glossary and assistant">Glossary</button>
+      <button class="btn ghost" data-act="appearance" title="Colour theme and font" aria-label="Appearance: colour theme and font">Aa</button>
+      <button class="btn ghost" data-act="theme" title="Switch between light and dark" aria-label="Toggle theme">◐</button>
+    </header>
+    <main class="content" id="page"></main>
+  </div>
+</div>
+<div class="modal-bg" id="modal"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div id="print-root"></div>
+<noscript><p style="padding:24px">WealthLens needs JavaScript. All calculations run in your browser; nothing is sent to a server.</p></noscript>
+<script>
+/*__JS__*/
+</script>
+</body>
+</html>
